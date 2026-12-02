@@ -11,6 +11,7 @@ import {
 import type { Language } from "../data/i18n";
 import { resolveLanguage } from "../data/i18n";
 import { DEFAULT_MODULES, loadModulePreferences, type ModulePrefs } from "../services/modulePreferences";
+import { loadWeatherPreferences, type WeatherPreferences } from "../services/weatherPresentation";
 export type { ModulePrefs } from "../services/modulePreferences";
 
 export type Theme = "system" | "light" | "dark";
@@ -31,6 +32,10 @@ export type CalendarPrefs = {
   showHolidays: boolean;
   showWeekNumbers: boolean;
   keyboardShortcut: boolean;
+  customYearSummary: boolean;
+  showNextCountdown: boolean;
+  yearSummaryTemplate: string;
+  returnToTodayOnFirstOpen: boolean;
 };
 
 export type UpdatePrefs = {
@@ -45,6 +50,7 @@ export type SettingsState = {
   calendar: CalendarPrefs;
   update: UpdatePrefs;
   modules: ModulePrefs;
+  weather: WeatherPreferences;
   launchAtLogin: boolean;
   ready: boolean;
 
@@ -57,6 +63,7 @@ export type SettingsState = {
   setCalendarPref: <K extends keyof CalendarPrefs>(key: K, value: CalendarPrefs[K]) => void;
   setUpdatePref: <K extends keyof UpdatePrefs>(key: K, value: UpdatePrefs[K]) => void;
   setModulePref: <K extends keyof ModulePrefs>(key: K, value: ModulePrefs[K]) => void;
+  setWeatherPref: <K extends keyof WeatherPreferences>(key: K, value: WeatherPreferences[K]) => void;
   setLaunchAtLogin: (enabled: boolean) => void;
   hydrateLaunchAtLogin: (enabled: boolean) => void;
 };
@@ -70,6 +77,7 @@ type Persisted = {
   calendar: CalendarPrefs;
   update: UpdatePrefs;
   modules: ModulePrefs;
+  weather: WeatherPreferences;
 };
 
 const defaults: Persisted = {
@@ -89,9 +97,14 @@ const defaults: Persisted = {
     showHolidays: true,
     showWeekNumbers: false,
     keyboardShortcut: true,
+    customYearSummary: false,
+    showNextCountdown: true,
+    yearSummaryTemplate: "",
+    returnToTodayOnFirstOpen: true,
   },
   update: { autoCheck: true, includeBeta: false },
   modules: DEFAULT_MODULES,
+  weather: loadWeatherPreferences(undefined),
 };
 
 function load(): Persisted {
@@ -121,9 +134,11 @@ function load(): Persisted {
         ...defaults.calendar,
         ...Object.fromEntries(Object.entries(parsed.calendar ?? {}).filter(([key, value]) => key in defaults.calendar && typeof value === "boolean")),
         weekStart: parsed.calendar?.weekStart === 0 || parsed.calendar?.weekStart === 1 || parsed.calendar?.weekStart === 6 ? parsed.calendar.weekStart : defaults.calendar.weekStart,
+        yearSummaryTemplate: typeof parsed.calendar?.yearSummaryTemplate === "string" ? parsed.calendar.yearSummaryTemplate.slice(0, 240) : defaults.calendar.yearSummaryTemplate,
       },
       update: { ...defaults.update, ...Object.fromEntries(Object.entries(parsed.update ?? {}).filter(([key, value]) => key in defaults.update && typeof value === "boolean")) },
       modules: loadModulePreferences(parsed.modules),
+      weather: loadWeatherPreferences(parsed.weather),
     };
   } catch {
     return defaults;
@@ -138,6 +153,7 @@ function persist(state: SettingsState) {
     calendar: state.calendar,
     update: state.update,
     modules: state.modules,
+    weather: state.weather,
   };
   try {
     localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
@@ -155,6 +171,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
     calendar: initial.calendar,
     update: initial.update,
     modules: initial.modules,
+    weather: initial.weather,
     launchAtLogin: false,
     ready: false,
 
@@ -204,6 +221,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
       set({ modules: { ...get().modules, [key]: value } });
       persist(get());
     },
+    setWeatherPref: (key, value) => {
+      set({ weather: loadWeatherPreferences({ ...get().weather, [key]: value }) });
+      persist(get());
+    },
     setLaunchAtLogin: (enabled) => {
       set({ launchAtLogin: enabled });
       // persistence is owned by the OS login manager, not localStorage
@@ -221,12 +242,13 @@ function syncSettings() {
     const calendar = shallow(current.calendar, saved.calendar) ? current.calendar : saved.calendar;
     const update = shallow(current.update, saved.update) ? current.update : saved.update;
     const modules = shallow(current.modules, saved.modules) ? current.modules : saved.modules;
+    const weather = shallow(current.weather, saved.weather) ? current.weather : saved.weather;
     if (current.theme === saved.theme && current.language === saved.language
       && appearance === current.appearance && calendar === current.calendar && update === current.update
-      && modules === current.modules) {
+      && modules === current.modules && weather === current.weather) {
       return current;
     }
-    return { ...saved, appearance, calendar, update, modules };
+    return { ...saved, appearance, calendar, update, modules, weather };
   });
 }
 

@@ -12,11 +12,11 @@ Implemented:
 
 - Tauri 2 desktop panels opened from the Windows taskbar clock or macOS menu bar icon
 - Fixed 7-column × 6-row month grid with month/year selection and a Today shortcut
-- Date selection and a separate detail panel with online Chinese almanac data
-- Current date highlight
-- Lunar dates via the browser's Chinese calendar, approximate solar-term dates, and built-in holiday labels and limited 2026 rest/workday overrides
+- Month and year views, with offline lunar dates, solar terms and an optional Chinese almanac
+- Personal countdowns on the calendar, with one-time, daily, weekly, monthly and Gregorian or lunar yearly reminders. After sleep or restart, mark missed reminders silently or send the most recent one once per event.
+- Gregorian/lunar date lookup and a date calculator that accounts for Chinese holiday and make-up workday arrangements when data is available
 - Searchable world clocks with 12/24-hour display and saved city choices
-- Current weather from Open-Meteo, IP-based location fallback, manual coordinates, and a clearable weather cache
+- Open-Meteo weather with date-matched forecasts, Celsius/Fahrenheit display and an optional temperature in the calendar header
 - System, light, and dark themes; settings panel and macOS menu bar icon styles
 - Hide the panel on close instead of quitting the app
 - Transparent, frameless window with skip-taskbar configuration
@@ -24,11 +24,10 @@ Implemented:
 
 Planned:
 
-- Year view
 - Complete validated lunar, solar-term, and annual statutory holiday/adjusted-workday data
-- User holiday overrides and events
+- User-defined holiday overrides
 - SQLite storage (current settings and caches use a local JSON file)
-- Autostart, system calendar, notifications and cloud sync
+- System calendar integration and cloud sync
 
 ## Tech stack
 
@@ -192,7 +191,9 @@ dogeCalendar/
 
 ## Current interactions
 
-- Click a date cell to open its detail panel and jump to its month.
+- A dot marks a date with personal countdowns. Click the date to see its events or add one for that day. In Calendar settings, show the next event beside the holiday countdown or use `{nextEvent}` in the footer template.
+- Press `Ctrl+J` (`Cmd+J` on macOS) to jump to a Gregorian or lunar date, add or subtract days, or compare dates. The difference excludes the start and includes the end; work/rest totals are left unknown if an annual schedule is missing.
+- The global wake shortcut defaults to `Ctrl+Shift+D` on Windows and `Cmd+Shift+D` on macOS. Record or enter a replacement in Calendar settings; a conflict leaves the old binding intact.
 - Use the arrows or month/year selectors to navigate; the Today button returns to the current date.
 - Open the world clock from the More menu. Set theme, location and weather options in Settings.
 - Closing the panel hides it; reopen it with the Windows taskbar clock or macOS menu bar icon.
@@ -215,7 +216,9 @@ World clocks, weather, location, caching and external requests use the Rust laye
 
 ## Privacy and data notes
 
-Opening date details requests almanac data for the selected date from `60s.viki.moe` (or `60s.7se.cn` as a fallback). The weather panel requests IP-based location from `ipwho.is`, `ipinfo.io` or `freeipapi.com`, then sends coordinates to Open-Meteo for current weather. These are third-party services; the IP-based location providers receive your IP address as part of the request. Setting manual coordinates avoids the IP-location lookup while using the saved location, but weather requests still send coordinates to Open-Meteo. The app saves location, weather cache and world clock preferences in a JSON file in the platform's app-data directory. Settings can clear the saved location and weather cache. No account or cloud sync is implemented.
+The almanac, lunar date lookup and personal countdowns work offline. System reminders do not send event details to a third party. Enabling Bark or ServerChan sends event titles and times to the selected service; keys are stored in the system credential store.
+
+Online weather sends coordinates to Open-Meteo. IP-based location services receive your IP address if automatic location is used; a saved manual location avoids that lookup. Location, weather cache and countdowns are stored locally. Settings can clear the saved location and weather cache. There is no account or cloud sync.
 
 ## License
 

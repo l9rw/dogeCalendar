@@ -35,9 +35,6 @@ static WINDOWS_LAYOUT_PENDING: AtomicBool = AtomicBool::new(false);
 #[cfg(windows)]
 static TAKEOVER_ENABLED: AtomicBool = AtomicBool::new(true);
 
-// Default global wake shortcut. `CmdOrCtrl` resolves to Cmd on macOS and Ctrl
-// elsewhere, so a single accelerator covers both platforms.
-const GLOBAL_SHORTCUT: &str = "CmdOrCtrl+Shift+D";
 // A held accelerator toggles once, including platforms with key-repeat events.
 static GLOBAL_SHORTCUT_HELD: AtomicBool = AtomicBool::new(false);
 const PANEL_LABELS: [&str; 4] = ["main", "detail", "clock", "appearance"];
@@ -51,6 +48,7 @@ mod domain;
 mod providers;
 mod services;
 mod state;
+mod wake_shortcut;
 #[cfg(windows)]
 mod taskbar_clock;
 
@@ -344,7 +342,9 @@ fn show_calendar_at(app: &tauri::AppHandle, x: i32, y: i32) {
             );
             let _ = window.set_position(pos);
         }
-        let _ = window.show();
+        if window.show().is_ok() {
+            let _ = app.emit_to("main", "calendar-opened", ());
+        }
         let _ = window.set_focus();
     }
 }
@@ -485,7 +485,7 @@ fn apply_windows_fallback_tray(app: &tauri::AppHandle, state: &AppState) -> Resu
 /// True when no Windows entry would remain reachable. The takeover flag is
 /// trusted (the hook itself cannot be probed from an IPC handler), but the
 /// fallback tray is only counted when it is actually built and visible, and
-/// the global shortcut only when it is registered without a conflict error.
+/// the global shortcut only when a live registration has been published.
 #[cfg(windows)]
 fn no_entry_available(takeover: bool, fallback: bool, shortcut: bool) -> bool {
     !takeover && !fallback && !shortcut
@@ -526,23 +526,18 @@ fn refuses_entry_change(
 
 /// Snapshot of which Windows entries are *effectively* available right now:
 /// takeover (by flag), fallback tray (built + visible), and the global
-/// shortcut (enabled + no registration error). Used by the entry guards and
+/// shortcut (live published registration). Used by the entry guards and
 /// the focus-loss handler so dismissal never strands a panel with no entry.
 #[cfg(windows)]
 fn effective_entries(app: &tauri::AppHandle, state: &AppState) -> (bool, bool, bool) {
-    let (takeover_flag, fallback_flag, shortcut_flag) = read_entry_flags(state);
+    let (takeover_flag, fallback_flag, _) = read_entry_flags(state);
     // The tray icon's visibility is always toggled in lockstep with the
     // persisted flag (apply_windows_fallback_tray calls set_visible(enabled)),
     // so the tray counts as available when the flag is on and the icon was
     // actually built. Tauri's TrayIcon exposes no is_visible() accessor.
     let fallback = fallback_flag
         && app.tray_by_id("calendar-fallback-tray").is_some();
-    let shortcut = shortcut_flag
-        && state
-            .global_shortcut_error
-            .lock()
-            .expect("global shortcut error mutex poisoned")
-            .is_none();
+    let shortcut = state.wake_shortcut.active() != 0;
     (takeover_flag, fallback, shortcut)
 }
 
@@ -574,8 +569,9 @@ fn fallback_tray_set(
     state: tauri::State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
+    let _entry_change = state.wake_shortcut.begin()?;
     // Refuse to hide the last actually-available entry. The takeover flag and
-    // the live shortcut error are checked here so a dead shortcut or a tray
+    // the live shortcut registration are checked here so a dead shortcut or a tray
     // that failed to build is not counted as a usable fallback.
     let (takeover, fallback, shortcut) = effective_entries(&app, &state);
     if refuses_entry_change(takeover, fallback, shortcut, EntryTarget::Fallback, enabled) {
@@ -626,6 +622,7 @@ fn taskbar_clock_takeover_set(
     state: tauri::State<'_, AppState>,
     enabled: bool,
 ) -> Result<bool, String> {
+    let _entry_change = state.wake_shortcut.begin()?;
     let (takeover, fallback, shortcut) = effective_entries(&app, &state);
     if refuses_entry_change(takeover, fallback, shortcut, EntryTarget::Takeover, enabled) {
         return Err("至少保留一个入口：任务栏时钟接管、托盘或全局快捷键".into());
@@ -645,38 +642,37 @@ fn taskbar_clock_takeover_set(
     }
 }
 
-/// Registers or unregisters the global wake shortcut. Returns the captured
-/// error (if any) so the caller can surface it without failing app startup or
-/// the IPC call. The Rust side owns registration; the JS API only toggles.
-fn set_global_shortcut(app: &tauri::AppHandle, enabled: bool) -> Option<String> {
-    GLOBAL_SHORTCUT_HELD.store(false, Ordering::Relaxed);
-    use tauri_plugin_global_shortcut::GlobalShortcutExt;
-    let shortcut = app.global_shortcut();
-    // Always clear first so toggling enabled->enabled reclaims the hotkey and
-    // disabled clears any lingering registration.
-    if let Err(error) = shortcut.unregister_all() {
-        return Some(error.to_string());
+struct WakeRegistration<'a>(&'a tauri::AppHandle);
+
+impl wake_shortcut::Registration for WakeRegistration<'_> {
+    fn register(&self, key: tauri_plugin_global_shortcut::Shortcut) -> Result<(), String> {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        self.0.global_shortcut().register(key).map_err(|e| e.to_string())
     }
-    if enabled {
-        match shortcut.register(GLOBAL_SHORTCUT) {
-            Ok(()) => None,
-            Err(error) => Some(error.to_string()),
-        }
-    } else {
-        None
+
+    fn unregister(&self, key: tauri_plugin_global_shortcut::Shortcut) -> Result<(), String> {
+        use tauri_plugin_global_shortcut::GlobalShortcutExt;
+        self.0.global_shortcut().unregister(key).map_err(|e| e.to_string())
     }
 }
 
 /// Apply the persisted global-shortcut preference at startup and store the
 /// resulting registration error so the UI can report a conflict.
 fn configure_global_shortcut(app: &tauri::AppHandle, state: &AppState) {
-    let enabled = state
-        .store
-        .data
-        .lock()
-        .expect("store mutex poisoned")
-        .global_shortcut_enabled;
-    let error = set_global_shortcut(app, enabled);
+    use wake_shortcut::Registration;
+    let (enabled, value) = {
+        let data = state.store.data.lock().expect("store mutex poisoned");
+        (data.global_shortcut_enabled, data.global_shortcut.clone())
+    };
+    let error = if enabled {
+        wake_shortcut::validate(&value).and_then(|key| {
+            WakeRegistration(app).register(key).map_err(|e| format!("conflict:{e}"))?;
+            state.wake_shortcut.publish(key.id());
+            Ok(())
+        }).err()
+    } else {
+        None
+    };
     *state
         .global_shortcut_error
         .lock()
@@ -685,12 +681,10 @@ fn configure_global_shortcut(app: &tauri::AppHandle, state: &AppState) {
 
 #[tauri::command]
 fn global_shortcut_get(state: tauri::State<'_, AppState>) -> GlobalShortcutConfig {
-    let enabled = state
-        .store
-        .data
-        .lock()
-        .expect("store mutex poisoned")
-        .global_shortcut_enabled;
+    let (enabled, shortcut) = {
+        let data = state.store.data.lock().expect("store mutex poisoned");
+        (data.global_shortcut_enabled, data.global_shortcut.clone())
+    };
     let error = state
         .global_shortcut_error
         .lock()
@@ -698,64 +692,68 @@ fn global_shortcut_get(state: tauri::State<'_, AppState>) -> GlobalShortcutConfi
         .clone();
     GlobalShortcutConfig {
         enabled,
-        shortcut: GLOBAL_SHORTCUT.to_string(),
+        shortcut,
         error,
     }
 }
 
 #[tauri::command]
-fn global_shortcut_set(
+fn global_shortcut_recording(state: tauri::State<'_, AppState>, enabled: bool) {
+    state.wake_shortcut.set_recording(enabled);
+}
+
+#[tauri::command]
+async fn global_shortcut_set(
     app: tauri::AppHandle,
-    state: tauri::State<'_, AppState>,
     enabled: bool,
+    shortcut: Option<String>,
 ) -> Result<GlobalShortcutConfig, String> {
-    // Pre-check: refuse to disable the last reachable Windows entry before
-    // touching the OS registration or the persisted flag.
-    #[cfg(windows)]
-    let suppressed_by_guard = {
-        let (takeover, fallback, shortcut) = effective_entries(&app, &state);
-        refuses_entry_change(takeover, fallback, shortcut, EntryTarget::Shortcut, enabled)
-    };
-    #[cfg(not(windows))]
-    let suppressed_by_guard = false;
-    if suppressed_by_guard {
-        return Err("至少保留一个入口：任务栏时钟接管、托盘或全局快捷键".into());
-    }
-
-    // Apply the OS registration first so a failed enable is never reported as
-    // enabled. The store flag is only changed once the hardware state is known.
-    let registration_error = set_global_shortcut(&app, enabled);
-
-    // An enable that could not register leaves the shortcut unusable; keep the
-    // previous persisted flag and surface the conflict instead of advertising a
-    // dead shortcut as enabled.
-    let persisted_enabled = if enabled && registration_error.is_some() {
-        state
-            .store
-            .data
-            .lock()
-            .expect("store mutex poisoned")
-            .global_shortcut_enabled
-    } else {
-        state
-            .store
-            .transaction(|data| {
+    // Plugin operations wait for the GUI thread. Do not hold a mutex that the
+    // GUI/event handler needs, nor run these operations on an async executor.
+    tauri::async_runtime::spawn_blocking(move || {
+        let state = app.state::<AppState>();
+        let _entry_change = state.wake_shortcut.begin()?;
+        #[cfg(windows)]
+        {
+            let (takeover, fallback, live) = effective_entries(&app, &state);
+            if refuses_entry_change(takeover, fallback, live, EntryTarget::Shortcut, enabled) {
+                return Err("lastEntry".into());
+            }
+        }
+        let explicit_binding = shortcut.is_some();
+        let value = shortcut.unwrap_or_else(|| {
+            state.store.data.lock().expect("store mutex poisoned").global_shortcut.clone()
+        });
+        let next = if enabled || explicit_binding {
+            Some(wake_shortcut::validate(&value)?)
+        } else {
+            None
+        };
+        let previous = {
+            let data = state.store.data.lock().expect("store mutex poisoned");
+            wake_shortcut::validate(&data.global_shortcut).ok()
+                .filter(|key| key.id() == state.wake_shortcut.active())
+        };
+        let result = wake_shortcut::change(&WakeRegistration(&app), &state.wake_shortcut,
+            previous, next, enabled, || state.store.transaction(|data| {
                 data.global_shortcut_enabled = enabled;
+                data.global_shortcut = value.clone();
                 Ok(())
-            })
-            .map_err(|error| format!("无法保存快捷键设置：{error}"))?;
-        enabled
-    };
-
-    *state
-        .global_shortcut_error
-        .lock()
-        .expect("global shortcut error mutex poisoned") = registration_error.clone();
-    Ok(GlobalShortcutConfig {
-        enabled: persisted_enabled,
-        shortcut: GLOBAL_SHORTCUT.to_string(),
-        error: registration_error,
-    })
+            }));
+        match result {
+            Ok(error) => {
+                GLOBAL_SHORTCUT_HELD.store(false, Ordering::Relaxed);
+                *state.global_shortcut_error.lock().expect("shortcut error mutex poisoned") = error.clone();
+                Ok(GlobalShortcutConfig { enabled, shortcut: value, error })
+            }
+            Err(error) => {
+                if state.wake_shortcut.active() == 0 {
+                    *state.global_shortcut_error.lock().expect("shortcut error mutex poisoned") = Some(error.clone());
+                }
+                Err(error)
+            }
+        }
+    }).await.map_err(|e| format!("registration:{e}"))?
 }
 
 #[cfg(target_os = "macos")]
@@ -1052,6 +1050,7 @@ fn show_calendar_below_tray(app: &tauri::AppHandle) {
             )
             .activateIgnoringOtherApps(true);
             panel.makeKeyAndOrderFront(None);
+            let _ = app.emit_to("main", "calendar-opened", ());
             #[cfg(debug_assertions)]
             eprintln!("calendar tray: show at AppKit ({x}, {y}), screen={visible_frame:?}");
         },
@@ -1222,6 +1221,7 @@ fn show_update_panel(app: tauri::AppHandle) -> Result<(), String> {
     restore_windows_calendar_layout(&window, None).map_err(|error| error.to_string())?;
     window.center().map_err(|error| error.to_string())?;
     window.show().map_err(|error| error.to_string())?;
+    let _ = app.emit_to("main", "calendar-opened", ());
     window.set_focus().map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -1355,12 +1355,6 @@ async fn open_aux_panel(
         window
             .set_position(tauri::LogicalPosition::new(x, y))
             .map_err(|error| error.to_string())?;
-        if label == "detail" {
-            if let Some(date) = date {
-                app.emit_to(label, "detail-date-changed", date)
-                    .map_err(|error| error.to_string())?;
-            }
-        }
         if !window.is_visible().map_err(|error| error.to_string())? {
             #[cfg(target_os = "macos")]
             show_macos_aux_panel(window, false).await?;
@@ -1374,6 +1368,13 @@ async fn open_aux_panel(
             show_macos_aux_panel(window, false).await?;
             #[cfg(not(target_os = "macos"))]
             window.set_focus().map_err(|error| error.to_string())?;
+        }
+        if label == "detail" {
+            if let Some(date) = date {
+                // The date also refreshes visible-only data in a reused, non-key macOS panel.
+                app.emit_to(label, "detail-date-changed", date)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         return Ok(());
     }
@@ -1460,6 +1461,34 @@ async fn show_macos_aux_panel(
 }
 
 #[tauri::command]
+fn open_detail_settings(
+    app: tauri::AppHandle,
+    view: String,
+    date: Option<String>,
+) -> Result<(), String> {
+    match view.as_str() {
+        "modules" => (),
+        "countdown" if date.as_deref().is_some_and(|day| {
+            chrono::NaiveDate::parse_from_str(day, "%Y-%m-%d").is_ok()
+        }) => (),
+        _ => return Err("Invalid settings destination".into()),
+    }
+    let main = app.get_webview_window("main").ok_or("Calendar window unavailable")?;
+    // Keep the main panel in place. Focus it before hiding detail so the blur handler
+    // never sees both windows unfocused and hides the calendar during this handoff.
+    main.set_focus().map_err(|error| error.to_string())?;
+    app.emit_to(
+        "main",
+        "detail-settings-requested",
+        serde_json::json!({ "view": view, "date": date }),
+    ).map_err(|error| error.to_string())?;
+    if let Some(detail) = app.get_webview_window("detail") {
+        detail.hide().map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 fn close_aux_panel(app: tauri::AppHandle, panel: String) -> Result<(), String> {
     if panel == "main" || !PANEL_LABELS.contains(&panel.as_str()) {
         return Err("未知面板".into());
@@ -1509,6 +1538,21 @@ pub fn run() {
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, _shortcut, event| {
                     use tauri_plugin_global_shortcut::ShortcutState;
+                    // Probes and retired registrations must never toggle panels.
+                    // This callback runs under the plugin's shortcut-map mutex.
+                    if app.state::<AppState>().wake_shortcut.active() != event.id {
+                        return;
+                    }
+                    let state = app.state::<AppState>();
+                    if state.wake_shortcut.recording() {
+                        // Registered keys may never reach the WebView. Record
+                        // on release so saving cannot turn key-repeat into a toggle.
+                        if event.state == ShortcutState::Released {
+                            GLOBAL_SHORTCUT_HELD.store(false, Ordering::Relaxed);
+                            let _ = app.emit_to("main", "global-shortcut-recorded", _shortcut.into_string());
+                        }
+                        return;
+                    }
                     // Only act on the press edge; ignore release and OS key-repeat.
                     if event.state != ShortcutState::Pressed {
                         GLOBAL_SHORTCUT_HELD.store(false, Ordering::Relaxed);
@@ -1573,11 +1617,14 @@ pub fn run() {
             commands::countdown::countdown_list,
             commands::countdown::countdown_save,
             commands::countdown::countdown_delete,
+            commands::countdown::countdown_calendar,
+            commands::countdown::countdown_clear_expired,
             commands::countdown::notification_config_get,
             commands::countdown::notification_config_save,
             commands::countdown::notification_test,
             global_shortcut_get,
             global_shortcut_set,
+            global_shortcut_recording,
             #[cfg(windows)]
             fallback_tray_get,
             #[cfg(windows)]
@@ -1587,6 +1634,7 @@ pub fn run() {
             #[cfg(windows)]
             taskbar_clock_takeover_set,
             open_aux_panel,
+            open_detail_settings,
             close_aux_panel,
             hide_calendar,
             commands::world_time::world_time_list_cities,

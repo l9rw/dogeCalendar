@@ -171,6 +171,16 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .detail-lunar { display: flex; align-items: center; gap: 8px; margin: 9px 0 15px; color: var(--text-soft); font-size: 12px; }
 .detail-lunar span:last-child { color: var(--text-dim); font-size: 11px; }
 .detail-divider { height: 1px; margin: 14px 0; background: var(--line); }
+.detail-countdowns { display: grid; gap: 7px; margin: 0 0 14px; padding: 10px 0; border-block: 1px solid var(--line); }
+.countdown-section-heading, .detail-modules-hint { display: flex; align-items: baseline; justify-content: space-between; flex-wrap: wrap; gap: 4px 8px; }
+.detail-countdowns h2 { margin: 0; color: var(--text); font-size: 13px; }
+.countdown-link { border: 0; padding: 3px 0; background: transparent; color: var(--blue); font-size: 12px; cursor: pointer; }
+.countdown-link:hover:not(:disabled) { text-decoration: underline; }
+.countdown-link:disabled { color: var(--muted); cursor: default; }
+.detail-countdowns p, .detail-modules-hint { margin: 0; color: var(--text-soft); font-size: 12px; line-height: 1.5; }
+.detail-countdowns ul { display: grid; gap: 5px; margin: 0; padding: 0; list-style: none; }
+.detail-countdowns li { display: flex; align-items: baseline; gap: 9px; color: var(--text); font-size: 12px; overflow-wrap: anywhere; }
+.detail-countdowns time { flex: none; color: var(--text-soft); font-variant-numeric: tabular-nums; }
 .detail-almanac { display: grid; gap: 11px; }
 .detail-section { display: grid; grid-template-columns: 24px minmax(0, 1fr); align-items: start; gap: 8px; }
 .detail-section .section-label { color: var(--blue); line-height: 1.6; }
@@ -206,7 +216,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .month-control > button { width: 36px; height: 36px; padding: 0; border: 0; border-radius: 8px; color: var(--text-dim); background: transparent; font-size: 24px; line-height: 1; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; }
 .month-control > button:hover { background: var(--surface-3); color: var(--blue); }
 
-.calendar-toolbar { position: relative; display: flex; align-items: center; gap: 4px; }
+.calendar-toolbar { position: relative; display: flex; min-width: 0; align-items: center; gap: 4px; }
+.calendar-toolbar > .toolbar-icon { flex-shrink: 0; }
 .toolbar-icon { width: 32px; height: 32px; padding: 0; border: 1px solid transparent; border-radius: 8px; color: var(--text-dim); background: transparent; cursor: pointer; display: inline-flex; align-items: center; justify-content: center; transition: background .12s, color .12s, border-color .12s; }
 .toolbar-icon:hover { background: var(--surface-3); color: var(--blue); }
 .toolbar-icon.active { color: var(--blue); border-color: var(--blue); background: var(--chip-soft); }
@@ -244,6 +255,8 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .day-cell.workday-cell { margin: 1px 2px; background: var(--workday-bg); }
 .day-cell.selected { outline: 2px solid var(--blue); outline-offset: -1px; background: var(--surface); }
 .day-cell.today:not(.selected) { box-shadow: inset 0 0 0 1px var(--blue); }
+.countdown-dot { position: absolute; bottom: 2px; left: 50%; width: 5px; height: 5px; transform: translateX(-50%); border: 2px solid var(--blue); border-radius: 50%; background: var(--blue); pointer-events: none; }
+[data-platform="windows"] .day-cell.today .countdown-dot { border-color: var(--on-accent); background: var(--on-accent); }
 .solar-day, .lunar-day, .solar-term { position: relative; z-index: 1; display: block; text-align: center; }
 .solar-day { font-size: 18px; font-weight: 500; line-height: 22px; }
 .lunar-day { margin-top: 1px; color: var(--text-soft); font-size: 11px; }
@@ -298,6 +311,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 
 .weather-card { position: relative; display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: 6px 8px; margin-bottom: 12px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 12px; background: linear-gradient(160deg, var(--surface-3), var(--surface)); }
 .weather-card.stale { opacity: .78; }
+.header-weather { display: inline-flex; align-items: center; flex: 0 1 112px; min-width: 0; max-width: 112px; gap: 4px; color: var(--text-soft); font-size: 11px; line-height: 1.3; white-space: nowrap; }
+.header-weather-place { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+.header-weather strong { flex: none; color: var(--text); font-size: 11px; font-weight: 600; font-variant-numeric: tabular-nums; }
+.header-weather[data-stale="true"] { color: var(--muted); }
+.weather-context { grid-column: 1 / -1; display: grid; gap: 3px; min-width: 0; color: var(--text-dim); font-size: 11px; line-height: 1.4; overflow-wrap: anywhere; }
+.weather-card:has(.weather-context) .weather-main,
+.weather-card:has(.weather-context) .weather-refresh { grid-row: 2; }
+.weather-temp .weather-range { display: flex; flex-wrap: wrap; gap: 4px 10px; }
+.weather-temp .weather-range span { color: var(--text); font-size: 16px; line-height: 1.3; }
 .calendar-data-note { display: flex; gap: 5px; align-items: center; flex: none; margin-top: 4px; color: var(--text-dim); font-size: 10px; line-height: 1.3; }
 .calendar-data-note span { overflow: hidden; text-overflow: ellipsis; }
 .calendar-data-note button { flex: none; border: 0; color: var(--blue); background: transparent; cursor: pointer; font-size: 10px; }
@@ -305,13 +327,15 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .date-jump > * { flex-shrink: 0; }
 .date-jump-title { padding-right: 30px; font-size: 14px; }
 .date-jump-modes, .date-jump-offset { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.date-jump-modes { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.date-jump-lunar { display: grid; grid-template-columns: 1.2fr 1fr .8fr; gap: 8px; }
 .date-jump-modes .info-button { min-height: 32px; padding: 6px; }
 .date-jump-modes .info-button[aria-pressed="true"] { color: var(--blue); border-color: var(--blue); background: var(--chip-soft); }
 .date-jump-field { display: grid; gap: 5px; min-width: 0; }
 .date-jump-field label { color: var(--text-soft); font-size: 12px; }
 .date-jump-field .settings-select { width: 100%; min-width: 0; font: inherit; font-size: 12px; }
 .date-jump-hint { margin: 0; color: var(--text-soft); font-size: 11px; line-height: 1.5; }
-.date-jump-result { display: grid; gap: 4px; padding: 9px 10px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface-2); font-size: 12px; }
+.date-jump-result { display: grid; gap: 4px; padding: 9px 10px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface-2); font-size: 12px; overflow-wrap: anywhere; line-height: 1.5; }
 .date-jump-result span { color: var(--text-soft); }
 .date-jump-result strong { color: var(--blue); font-variant-numeric: tabular-nums; overflow-wrap: anywhere; }
 .location-coordinates { margin: 10px 0 14px; padding: 10px; border: 1px solid var(--line); border-radius: 10px; color: var(--text); font-size: 12px; }
@@ -320,6 +344,18 @@ button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-
 .calendar-countdown-summary { display: flex; align-items: baseline; justify-content: space-between; gap: 4px 10px; flex: none; flex-wrap: wrap; margin-top: 4px; padding: 3px; color: var(--text-dim); font-size: 11px; line-height: 1.5; }
 .calendar-countdown-holiday { min-width: 0; padding: 0; border: 0; background: transparent; color: var(--blue); font-size: inherit; line-height: inherit; text-align: left; overflow-wrap: anywhere; cursor: pointer; }
 .calendar-countdown-summary > span { overflow-wrap: anywhere; }
+.calendar-personal-countdown { max-width: 100%; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.calendar-year-summary { min-width: 0; max-width: 100%; white-space: pre-wrap; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.calendar-year-summary:empty { display: none; }
+.year-summary-settings { display: grid; gap: 8px; min-width: 0; color: var(--text); font-size: 13px; }
+.year-summary-input { width: 100%; min-width: 0; padding: 9px 10px; resize: vertical; min-height: 72px; max-height: 160px; border: 1px solid var(--border-strong); border-radius: 9px; color: var(--text); background: var(--surface); font: inherit; }
+.year-summary-parameters { display: flex; flex-wrap: wrap; gap: 6px; }
+.year-summary-parameters .info-button { padding: 6px 9px; font-size: 12px; }
+.year-summary-settings .settings-description, .year-summary-help { margin: 0; line-height: 1.6; color: var(--text-soft); overflow-wrap: anywhere; }
+.year-summary-help summary { color: var(--blue); cursor: pointer; }
+.year-summary-help p { margin: 6px 0; }
+.year-summary-preview-box { display: grid; gap: 6px; padding: 10px; border: 1px solid var(--border-strong); border-radius: 9px; background: var(--surface-2); color: var(--text-soft); }
+.year-summary-preview { color: var(--text); white-space: pre-wrap; overflow-wrap: anywhere; max-height: 120px; overflow-y: auto; }
 .location-search { display: grid; gap: 8px; margin: 8px 0; color: var(--text); font-size: 13px; }
 .location-search .location-input { width: 100%; }
 .location-search-results { display: grid; gap: 6px; }
@@ -463,6 +499,9 @@ button:focus-visible, input:focus-visible, select:focus-visible { outline: 2px s
 .countdown-form, .countdown-form fieldset { display: grid; gap: 8px; min-width: 0; }
 .countdown-form label, .countdown-form legend { font-size: 13px; color: var(--text); }
 .countdown-form .location-input { width: 100%; }
+.countdown-options { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+.countdown-options label { display: grid; gap: 6px; min-width: 0; }
+.countdown-options select { width: 100%; min-width: 0; }
 .countdown-form fieldset { margin: 0; padding: 12px; border: 1px solid var(--border-strong); border-radius: 10px; }
 .countdown-check { display: flex; align-items: center; gap: 8px; }
 .countdown-check input { accent-color: var(--blue); }

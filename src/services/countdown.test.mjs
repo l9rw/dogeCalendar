@@ -1,6 +1,30 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { countdownTarget, localDateTimeValue, remainingTime, validBarkServer } from "./countdown.ts";
+import { countdownTarget, initialCountdownTime, localDateTimeValue, nextCountdownText, remainingTime, validBarkServer } from "./countdown.ts";
+import { translator } from "../data/i18n.ts";
+
+test("opening a countdown from detail preserves the selected day, including at midnight", () => {
+  const now = new Date(2030, 0, 1, 23, 58);
+  assert.equal(initialCountdownTime(undefined, now), "2030-01-02T00:03");
+  assert.equal(initialCountdownTime("2030-01-01", now), "2030-01-01T23:59");
+  assert.equal(initialCountdownTime("2030-01-02", now), "2030-01-02T09:00");
+  assert.equal(initialCountdownTime("2030-01-01", new Date(2030, 0, 1, 12)), "2030-01-01T12:05");
+  assert.equal(initialCountdownTime("1990-10-01", now), "1990-10-01T09:00");
+  assert.equal(initialCountdownTime("2030-02-01", now), "2030-02-01T09:00");
+  assert.equal(countdownTarget("1990-10-01T09:00", now.getTime(), true), new Date(1990, 9, 1, 9).getTime() / 1000);
+  assert.equal(countdownTarget("1990-10-01T09:00", now.getTime(), false), null);
+  assert.equal(countdownTarget("1990-02-30T09:00", now.getTime(), true), null);
+});
+
+test("personal summary uses local civil days and does not reinterpret tokens in event titles", () => {
+  const now = new Date(2030, 2, 9, 23, 59);
+  const title = "$& {when} {nextEvent}";
+  const text = (day, language) => nextCountdownText({ title, target_at: new Date(2030, 2, day, 9).getTime() / 1000 }, now,
+    language === "zh_CN" ? "zh-CN" : "en-US", translator(language).t);
+  assert.match(text(9, "zh_CN"), /^\$& \{when\} \{nextEvent\} · 今天 /);
+  assert.equal(text(10, "en_US"), `${title} · Tomorrow`);
+  assert.equal(text(11, "zh_CN"), `${title} · 还有 2 天`);
+});
 
 test("countdown converts local input to a UTC instant and round trips", () => {
   const date = new Date(2030, 9, 10, 14, 30);

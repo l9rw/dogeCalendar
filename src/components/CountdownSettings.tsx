@@ -1,14 +1,15 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { isPermissionGranted, requestPermission } from "@tauri-apps/plugin-notification";
 import { translator } from "../data/i18n";
 import { syncRuntimePreferences, useSettingsStore } from "../stores/settingsStore";
-import { countdownApi, type CountdownEvent, type NotificationChannel, type NotificationConfig } from "../services/countdownApi";
-import { countdownTarget, localDateTimeValue, remainingTime, validBarkServer } from "../services/countdown";
+import { countdownApi, type CountdownEvent, type CountdownRepeat, type MissedPolicy, type NotificationChannel, type NotificationConfig } from "../services/countdownApi";
+import { countdownTarget, initialCountdownTime, localDateTimeValue, remainingTime, validBarkServer } from "../services/countdown";
+import { solarToLunar } from "../services/dateCalculation";
 import { startVisibleClock } from "../services/visibleClock";
 
-export function CountdownSettings() {
+export function CountdownSettings({ initialDate }: { initialDate?: string }) {
   const language = useSettingsStore((state) => state.language);
   const network = useSettingsStore((state) => state.modules.network);
   const { t, inChinese } = translator(language);
@@ -16,7 +17,11 @@ export function CountdownSettings() {
   const [config, setConfig] = useState<NotificationConfig | null>(null);
   const [id, setId] = useState<string | null>(null);
   const [title, setTitle] = useState("");
-  const [target, setTarget] = useState(() => localDateTimeValue(new Date(Date.now() + 5 * 60_000)));
+  const [target, setTarget] = useState(() => initialCountdownTime(initialDate));
+  const [leadSeconds, setLeadSeconds] = useState(60);
+  const [repeat, setRepeat] = useState<CountdownRepeat>("none");
+  const [missedPolicy, setMissedPolicy] = useState<MissedPolicy>("silent");
+  const [confirmCleanup, setConfirmCleanup] = useState(false);
   const [barkKey, setBarkKey] = useState<string | null>(null);
   const [serverchanKey, setServerchanKey] = useState<string | null>(null);
   const [configDirty, setConfigDirty] = useState(false);
@@ -74,6 +79,18 @@ export function CountdownSettings() {
     };
   }, [native]);
 
+  const earliest = events.reduce((at, event) => Math.min(at, event.next_at ?? Infinity), Infinity);
+  const nextHasPassed = now >= earliest + 1;
+  useEffect(() => {
+    if (!native || !nextHasPassed) return;
+    let active = true;
+    const version = ++refreshVersion.current;
+    void countdownApi.list().then((values) => {
+      if (active && version === refreshVersion.current) setEvents(values);
+    }).catch((failure) => { if (active) setError(String(failure)); });
+    return () => { active = false; };
+  }, [native, earliest, nextHasPassed]);
+
   const run = async (action: () => Promise<void>) => {
     if (actionRunning.current) return;
     actionRunning.current = true;
@@ -107,8 +124,12 @@ export function CountdownSettings() {
 
   const reset = () => {
     setId(null); setTitle("");
-    setTarget(localDateTimeValue(new Date(Date.now() + 5 * 60_000)));
+    setTarget(initialCountdownTime(initialDate));
+    setLeadSeconds(60); setRepeat("none"); setMissedPolicy("silent");
   };
+
+  const expiredCount = events.filter((event) => event.next_at === null).length;
+  const lunarSeed = useMemo(() => repeat === "lunar_yearly" ? solarToLunar(new Date(target)) : null, [repeat, target]);
 
   return <div className="countdown-settings">
     <p className="settings-description">{t("countdown.description")}</p>
@@ -120,23 +141,38 @@ export function CountdownSettings() {
     <form className="countdown-form" onSubmit={(event) => {
       event.preventDefault();
       void run(async () => {
-        const targetAt = countdownTarget(target);
-        if (!title.trim() || Array.from(title.trim()).length > 100 || targetAt === null) throw new Error(t("countdown.invalid"));
+        const targetAt = countdownTarget(target, Date.now(), repeat !== "none");
+        if (!title.trim() || Array.from(title.trim()).length > 100 || targetAt === null || (repeat === "lunar_yearly" && !lunarSeed)) throw new Error(t("countdown.invalid"));
         // Permission is requested only from an explicit user action, never at startup.
         await allowNotifications();
         await syncRuntimePreferences();
-        await countdownApi.save(id, title.trim(), targetAt, inChinese ? "zh" : "en");
+        await countdownApi.save(id, title.trim(), targetAt, inChinese ? "zh" : "en", leadSeconds, repeat, missedPolicy);
         reset();
         await refreshAfterAction();
         setMessage(t("countdown.saved"));
       });
     }}>
       <label htmlFor="countdown-title">{t("countdown.eventTitle")}</label>
-      <input ref={titleInput} id="countdown-title" className="location-input" value={title} maxLength={100} required disabled={!native || busy}
+      <input ref={titleInput} id="countdown-title" className="location-input" value={title} maxLength={100} autoFocus={!!initialDate} required disabled={!native || busy}
         onChange={(event) => setTitle(event.target.value)} />
       <label htmlFor="countdown-target">{t("countdown.target")}</label>
       <input id="countdown-target" className="location-input" type="datetime-local" value={target} required disabled={!native || busy}
         onChange={(event) => setTarget(event.target.value)} />
+      <div className="countdown-options">
+        <label>{t("countdown.lead")}<select className="settings-select" value={leadSeconds} disabled={!native || busy} onChange={(event) => setLeadSeconds(Number(event.target.value))}>
+          {[0, 60, 300, 900, 86400].map((value) => <option key={value} value={value}>{t(`countdown.lead.${value}`)}</option>)}
+        </select></label>
+        <label>{t("countdown.repeat")}<select className="settings-select" value={repeat} disabled={!native || busy} onChange={(event) => setRepeat(event.target.value as CountdownRepeat)}>
+          {(["none", "daily", "weekly", "monthly", "yearly", "lunar_yearly"] as const).map((value) => <option key={value} value={value}>{t(`countdown.repeat.${value}`)}</option>)}
+        </select></label>
+      </div>
+      {repeat === "lunar_yearly" && <p className="settings-description" role="status">{lunarSeed
+        ? t("countdown.lunarSeed").replace("{month}", `${lunarSeed.month < 0 ? t("calendar.leapMonth") + " " : ""}${Math.abs(lunarSeed.month)}`).replace("{day}", String(lunarSeed.day))
+        : t("calendar.invalidLunarDate")}</p>}
+      <label htmlFor="countdown-missed">{t("countdown.missedPolicy")}</label>
+      <select id="countdown-missed" className="settings-select" value={missedPolicy} disabled={!native || busy} onChange={(event) => setMissedPolicy(event.target.value as MissedPolicy)}>
+        <option value="silent">{t("countdown.policy.silent")}</option><option value="once">{t("countdown.policy.once")}</option>
+      </select>
       <p className="settings-description">{t("countdown.timeHint")}</p>
       <div className="countdown-actions">
         <button className="info-button primary" disabled={!native || busy || loading}>{t(id ? "countdown.save" : "countdown.add")}</button>
@@ -145,12 +181,26 @@ export function CountdownSettings() {
     </form>
 
     <section className="countdown-list" aria-label={t("countdown.events")}>
-      <h3>{t("countdown.events")}</h3>
+      <div className="countdown-section-heading"><h3>{t("countdown.events")}</h3>
+        {expiredCount > 0 && !confirmCleanup && <button type="button" className="countdown-link" disabled={busy} onClick={() => setConfirmCleanup(true)}>{t("countdown.clearExpired")} ({expiredCount})</button>}
+      </div>
+      {confirmCleanup && expiredCount > 0 && <div className="countdown-actions">
+        <button type="button" className="info-button" disabled={busy} onClick={() => void run(async () => {
+          const cleared = await countdownApi.clearExpired();
+          if (events.some((event) => event.id === id && event.next_at === null)) reset();
+          setConfirmCleanup(false);
+          await refreshAfterAction();
+          setMessage(t("countdown.cleared").replace("{count}", String(cleared)));
+        })}>{t("countdown.confirmClear").replace("{count}", String(expiredCount))}</button>
+        <button type="button" className="info-button" disabled={busy} onClick={() => setConfirmCleanup(false)}>{t("settings.back")}</button>
+      </div>}
       {!loading && !events.length && <p className="settings-description">{t("countdown.empty")}</p>}
-      {[...events].sort((a, b) => a.target_at - b.target_at).map((event) => <article className="countdown-event" key={event.id}>
+      {[...events].sort((a, b) => (a.next_at ?? Infinity) - (b.next_at ?? Infinity) || a.target_at - b.target_at).map((event) => <article className="countdown-event" key={event.id}>
         <strong>{event.title}</strong>
-        <time dateTime={new Date(event.target_at * 1000).toISOString()}>{new Date(event.target_at * 1000).toLocaleString(inChinese ? "zh-CN" : "en-US")}</time>
-        <span className="countdown-remaining">{event.target_at <= now ? t("countdown.expired") : remainingTime(event.target_at, now)}</span>
+        <time dateTime={new Date((event.next_at ?? event.target_at) * 1000).toISOString()}>{new Date((event.next_at ?? event.target_at) * 1000).toLocaleString(inChinese ? "zh-CN" : "en-US")}</time>
+        <span>{t(`countdown.repeat.${event.repeat}`)} · {t(`countdown.lead.${event.lead_seconds}`)}</span>
+        <span className="countdown-remaining">{event.next_at === null ? t("countdown.expired") : remainingTime(event.next_at, now)}</span>
+        {event.missed && <span>{t("countdown.missed")}</span>}
         {event.reminded_at !== null && !event.delivery_results.length && <span>{t("countdown.dispatched")}</span>}
         {event.delivery_results.map((result) => <span className="countdown-delivery" key={result.channel}>
           {t(`countdown.${result.channel}`)}: {t(`countdown.status.${result.status}`) === `countdown.status.${result.status}` ? result.status : t(`countdown.status.${result.status}`)}
@@ -158,6 +208,7 @@ export function CountdownSettings() {
         <div className="countdown-actions">
           <button className="info-button" disabled={busy} onClick={() => {
             setId(event.id); setTitle(event.title); setTarget(localDateTimeValue(new Date(event.target_at * 1000)));
+            setLeadSeconds(event.lead_seconds); setRepeat(event.repeat); setMissedPolicy(event.missed_policy);
             titleInput.current?.focus();
           }}>{t("countdown.edit")}</button>
           <button className="info-button" disabled={busy} onClick={() => void run(async () => {

@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useState } from "react";
 import { listen } from "@tauri-apps/api/event";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useInfoStore } from "../stores/infoStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { translator } from "../data/i18n";
 import type { WeatherReport } from "../services/ipc";
+import { formatTemperature, selectedWeatherForecast, weatherIsStale } from "../services/weatherPresentation";
 
 const ICONS: Record<string, string> = {
   sun: "☀",
@@ -38,68 +40,90 @@ function RefreshIcon({ spinning = false }: { spinning?: boolean }) {
   );
 }
 
-export function WeatherCard() {
+// Main and detail are separate WebViews. Load on actual shows, including the
+// non-key AppKit detail window, without polling while either panel is hidden.
+function useWeatherData(enabled: boolean) {
+  const networkEnabled = useSettingsStore((state) => state.modules.network);
+  const language = useSettingsStore((state) => state.language);
+  useEffect(() => {
+    if (!enabled || !("__TAURI_INTERNALS__" in window)) return;
+    let active = true;
+    const panel = getCurrentWindow();
+    const load = () => { if (active) void useInfoStore.getState().loadWeather(); };
+    const listeners = [
+      listen<WeatherReport>("weather-refreshed", ({ payload }) => { if (active) useInfoStore.getState().applyWeather(payload); }),
+      panel.listen(panel.label === "detail" ? "detail-date-changed" : "calendar-opened", load),
+      panel.onFocusChanged(load),
+    ];
+    void Promise.allSettled(listeners).then(load);
+    document.addEventListener("visibilitychange", load);
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", load);
+      for (const listener of listeners) void listener.then((dispose) => dispose()).catch(console.error);
+    };
+  }, [enabled, networkEnabled, language]);
+}
+
+function fetchedTimestamp(seconds: number, inChinese: boolean, unknown: string) {
+  const date = new Date(seconds * 1000);
+  return Number.isFinite(seconds) && seconds > 0 && !Number.isNaN(date.getTime())
+    ? date.toLocaleString(inChinese ? "zh-CN" : "en-US", { year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "2-digit" })
+    : unknown;
+}
+
+export function HeaderWeather() {
+  const enabled = useSettingsStore((state) => state.modules.weather && state.weather.showInHeader);
+  const networkEnabled = useSettingsStore((state) => state.modules.network);
+  const unit = useSettingsStore((state) => state.weather.temperatureUnit);
+  const language = useSettingsStore((state) => state.language);
+  const report = useInfoStore((state) => state.weather);
+  useWeatherData(enabled);
+  if (!enabled || !report) return null;
+  const { t, inChinese } = translator(language);
+  const data = report.data;
+  const stale = !networkEnabled || weatherIsStale(report);
+  const temperature = formatTemperature(data.temperature, unit);
+  const condition = weatherDescription(data.weather_code, data.description, inChinese);
+  const label = `${t(stale ? "weather.cachedLocation" : "weather.currentLocation")}: ${data.location_label}, ${condition}, ${temperature}. ${t("weather.updated")}: ${fetchedTimestamp(data.fetched_at, inChinese, t("weather.unknownTime"))}`;
+  return (
+    <span className="header-weather" role="img" aria-label={label} title={label} data-stale={stale}>
+      <span className="header-weather-place" aria-hidden="true">{data.location_label.split(",")[0].trim()}</span>
+      <span aria-hidden="true">{ICONS[data.icon] ?? "☁"}</span>
+      <strong aria-hidden="true">{temperature}</strong>
+      {stale && <span aria-hidden="true">*</span>}
+    </span>
+  );
+}
+
+export function WeatherCard({ selectedDate }: { selectedDate?: string }) {
   const [refreshing, setRefreshing] = useState(false);
   const modules = useSettingsStore((state) => state.modules);
   const language = useSettingsStore((state) => state.language);
+  const unit = useSettingsStore((state) => state.weather.temperatureUnit);
   const { t, inChinese } = useMemo(() => translator(language), [language]);
   const weather = useInfoStore((state) => state.weather);
   const loading = useInfoStore((state) => state.loadingWeather);
   const error = useInfoStore((state) => state.weatherError);
   const loadWeather = useInfoStore((state) => state.loadWeather);
-  const loadLocation = useInfoStore((state) => state.loadLocation);
-  const applyWeather = useInfoStore((state) => state.applyWeather);
 
   const weatherEnabled = modules.weather;
   const networkEnabled = modules.network;
 
-  useEffect(() => {
-    if (!weatherEnabled) return;
-    let active = true;
-    const listener = listen<WeatherReport>("weather-refreshed", (event) => {
-      if (active) applyWeather(event.payload);
-    });
-    // Subscribe before requesting a stale cache's background refresh.
-    void listener.then(() => {
-      if (active) return loadLocation().then(() => { if (active) return loadWeather(); });
-    }).catch(console.error);
-    return () => {
-      active = false;
-      void listener.then((dispose) => dispose()).catch(console.error);
-    };
-  }, [weatherEnabled, networkEnabled, language, loadLocation, loadWeather, applyWeather]);
-
-  useEffect(() => {
-    if (!weatherEnabled) return;
-    const onVisibility = () => {
-      if (!document.hidden) void loadWeather();
-    };
-    const onFocus = () => void loadWeather();
-    document.addEventListener("visibilitychange", onVisibility);
-    window.addEventListener("focus", onFocus);
-    return () => {
-      document.removeEventListener("visibilitychange", onVisibility);
-      window.removeEventListener("focus", onFocus);
-    };
-  }, [weatherEnabled, loadWeather]);
+  useWeatherData(weatherEnabled);
 
   const data = weather?.data ?? null;
+  const stale = !!weather && (!networkEnabled || weatherIsStale(weather));
+  const forecast = weather && selectedDate && !stale ? selectedWeatherForecast(weather, selectedDate) : null;
 
   const refresh = async () => {
-    if (loading || refreshing) return;
+    if (loading || refreshing || !networkEnabled) return;
     setRefreshing(true);
     try {
-      await Promise.all([loadWeather(), new Promise<void>((resolve) => window.setTimeout(resolve, 500))]);
+      await Promise.all([loadWeather(true), new Promise<void>((resolve) => window.setTimeout(resolve, 500))]);
     } finally {
       setRefreshing(false);
     }
-  };
-
-  const formatForecastDate = (value: string, index: number) => {
-    const date = new Date(`${value}T12:00:00`);
-    if (Number.isNaN(date.getTime())) return inChinese ? `+${index}天` : `+${index}d`;
-    if (date.toDateString() === new Date().toDateString()) return t("today");
-    return date.toLocaleDateString(inChinese ? "zh-CN" : "en-US", { month: "numeric", day: "numeric" });
   };
 
   if (!weatherEnabled) return null;
@@ -116,18 +140,20 @@ export function WeatherCard() {
     if (!networkEnabled) {
       return (
         <div className="weather-card weather-empty">
+          {selectedDate && <span className="weather-context">{selectedDate}: {t("weather.noForecast")}</span>}
           <span className="weather-empty-text">{t("modules.offline")}</span>
         </div>
       );
     }
     return (
       <div className="weather-card weather-empty">
+        {selectedDate && <span className="weather-context">{selectedDate}: {t("weather.noForecast")}</span>}
         <span className="weather-empty-text">
           {error ?? t("weather.empty")}
         </span>
         <button
           className="weather-refresh"
-          disabled={loading}
+           disabled={loading || refreshing}
           onClick={() => void refresh()}
           aria-label={loading || refreshing ? t("weather.refreshing") : t("weather.refresh")}
           title={loading || refreshing ? t("weather.refreshing") : t("weather.refresh")}
@@ -139,23 +165,29 @@ export function WeatherCard() {
   }
 
   return (
-    <div className={`weather-card ${weather?.stale ? "stale" : ""}`}>
+    <div className={`weather-card ${stale ? "stale" : ""}`}>
+      <div className="weather-context">
+        {selectedDate && <span>{selectedDate}: {t(forecast ? "weather.selectedForecast" : "weather.noForecast")}</span>}
+        {!forecast && <span>{t(stale ? "weather.cachedLocation" : "weather.currentLocation")}</span>}
+      </div>
       <div className="weather-main">
-        <span className="weather-icon">{ICONS[data.icon] ?? "🌤"}</span>
+        <span className="weather-icon" aria-hidden="true">{ICONS[(forecast ?? data).icon] ?? "☁"}</span>
         <div className="weather-temp">
-          <strong>{Math.round(data.temperature)}°</strong>
-          <span>{weatherDescription(data.weather_code, data.description, inChinese)}</span>
+          {forecast ? <strong className="weather-range"><span>{t("weather.high")} {formatTemperature(forecast.temperature_max, unit)}</span><span>{t("weather.low")} {formatTemperature(forecast.temperature_min, unit)}</span></strong>
+            : <strong>{formatTemperature(data.temperature, unit)}</strong>}
+          <span>{weatherDescription((forecast ?? data).weather_code, (forecast ?? data).description, inChinese)}</span>
         </div>
       </div>
       <div className="weather-meta">
         <span className="weather-place">{data.location_label.split(",")[0].trim()}</span>
-        {data.apparent_temperature != null && (
-          <span>{t("weather.feels")} {Math.round(data.apparent_temperature)}°</span>
+        {!forecast && data.apparent_temperature != null && (
+          <span>{t("weather.feels")} {formatTemperature(data.apparent_temperature, unit)}</span>
         )}
-        {data.humidity != null && <span>{t("weather.humidity")} {Math.round(data.humidity)}%</span>}
-        {data.wind_speed != null && (
+        {!forecast && data.humidity != null && <span>{t("weather.humidity")} {Math.round(data.humidity)}%</span>}
+        {!forecast && data.wind_speed != null && (
           <span>{t("weather.wind")} {Math.round(data.wind_speed)} km/h</span>
         )}
+        <span>{t("weather.updated")}: {fetchedTimestamp(data.fetched_at, inChinese, t("weather.unknownTime"))}</span>
       </div>
       <button
         className="weather-refresh"
@@ -166,17 +198,6 @@ export function WeatherCard() {
       >
         <RefreshIcon spinning={loading || refreshing} />
       </button>
-      {!!data.forecast?.length && (
-        <div className="weather-forecast" aria-label={t("weather.forecast")}>
-          {data.forecast.slice(0, 3).map((item, index) => (
-            <div className="weather-forecast-day" key={item.date}>
-              <span>{formatForecastDate(item.date, index)}</span>
-              <b>{ICONS[item.icon] ?? "🌤"}</b>
-              <strong>{Math.round(item.temperature_max)}° <em>{Math.round(item.temperature_min)}°</em></strong>
-            </div>
-          ))}
-        </div>
-      )}
     </div>
   );
 }

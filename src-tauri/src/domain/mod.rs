@@ -121,6 +121,8 @@ pub struct StoreData {
     // run; a registration conflict surfaces an error without disabling the app.
     #[serde(default = "default_true")]
     pub global_shortcut_enabled: bool,
+    #[serde(default = "default_global_shortcut")]
+    pub global_shortcut: String,
     #[serde(default)]
     pub countdowns: Vec<CountdownRecord>,
     #[serde(default)]
@@ -133,12 +135,36 @@ pub struct CountdownRecord {
     pub title: String,
     pub target_at: i64,
     pub language: String,
+    #[serde(default = "default_countdown_lead")]
+    pub lead_seconds: i64,
+    #[serde(default)]
+    pub repeat: crate::services::recurrence::Repeat,
+    #[serde(default)]
+    pub missed_policy: MissedPolicy,
+    #[serde(default)]
+    pub missed: bool,
+    #[serde(default)]
+    pub last_processed_at: Option<i64>,
+    #[serde(default)]
+    pub scheduled_from: i64,
     #[serde(default)]
     pub reminded_at: Option<i64>,
     #[serde(default)]
     pub delivery_results: Vec<DeliveryResult>,
     #[serde(default)]
     pub generation: u64,
+}
+
+fn default_countdown_lead() -> i64 {
+    60
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MissedPolicy {
+    #[default]
+    Silent,
+    Once,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -192,6 +218,7 @@ impl Default for StoreData {
             #[cfg(windows)]
             taskbar_clock_takeover_enabled: true,
             global_shortcut_enabled: true,
+            global_shortcut: default_global_shortcut(),
             countdowns: Vec::new(),
             notification_config: NotificationConfig::default(),
         }
@@ -200,6 +227,10 @@ impl Default for StoreData {
 
 fn default_true() -> bool {
     true
+}
+
+pub fn default_global_shortcut() -> String {
+    "CmdOrCtrl+Shift+D".into()
 }
 
 /// Snapshot of the global-shortcut toggle exposed to the UI. `error` is null
@@ -323,13 +354,16 @@ mod common_tests {
         // run, and disabling must persist + round-trip.
         let fresh: StoreData = serde_json::from_str("{}").unwrap();
         assert!(fresh.global_shortcut_enabled);
+        assert_eq!(fresh.global_shortcut, "CmdOrCtrl+Shift+D");
 
         let mut data = StoreData::default();
         data.global_shortcut_enabled = false;
+        data.global_shortcut = "Control+Shift+KeyK".into();
         let json = serde_json::to_string(&data).unwrap();
         assert!(json.contains("\"global_shortcut_enabled\":false"));
         let restored: StoreData = serde_json::from_str(&json).unwrap();
         assert!(!restored.global_shortcut_enabled);
+        assert_eq!(restored.global_shortcut, "Control+Shift+KeyK");
     }
 
     #[cfg(windows)]

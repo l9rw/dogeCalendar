@@ -27,6 +27,7 @@ async function createClockStore() {
   }).outputText;
   for (const [specifier, url] of [
     ["zustand", import.meta.resolve("zustand")],
+    ["@tauri-apps/api/window", import.meta.resolve("@tauri-apps/api/window")],
     ["../services/ipc", apiUrl],
     ["./settingsStore", settingsUrl],
     ["../data/i18n", new URL("../data/i18n.ts", import.meta.url).href],

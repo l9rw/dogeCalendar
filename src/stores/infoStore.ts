@@ -1,4 +1,5 @@
 import { create } from "zustand";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   locationApi,
   weatherApi,
@@ -11,6 +12,7 @@ import {
 import { useSettingsStore, syncRuntimePreferences } from "./settingsStore";
 import { resolveLanguage } from "../data/i18n";
 let clockSearchRevision = 0;
+let lastWeatherRequest = { at: 0, key: "" };
 
 type InfoState = {
   clocks: WorldClockSnapshot[];
@@ -31,7 +33,7 @@ type InfoState = {
   reorderClocks: (timezones: string[]) => Promise<void>;
   search: (query: string) => Promise<void>;
 
-  loadWeather: () => Promise<void>;
+  loadWeather: (force?: boolean) => Promise<void>;
   applyWeather: (report: WeatherReport) => void;
   clearWeatherCache: () => Promise<void>;
   loadLocation: () => Promise<void>;
@@ -102,12 +104,19 @@ export const useInfoStore = create<InfoState>((set, get) => ({
     }
   },
 
-  loadWeather: async () => {
-    const { modules } = useSettingsStore.getState();
-    if (!modules.weather || document.hidden || get().loadingWeather) return;
+  loadWeather: async (force = false) => {
+    const visible = () => typeof window !== "undefined" && "__TAURI_INTERNALS__" in window
+      ? getCurrentWindow().isVisible().catch(() => false) : !document.hidden;
+    if (!useSettingsStore.getState().modules.weather || !await visible()) return;
+    const { modules, language: preference } = useSettingsStore.getState();
+    if (!modules.weather || get().loadingWeather) return;
+    const key = `${modules.network}:${resolveLanguage(preference)}`;
+    if (!force && lastWeatherRequest.key === key && Date.now() - lastWeatherRequest.at < 1000) return;
+    lastWeatherRequest = { at: Date.now(), key };
     set({ loadingWeather: true, weatherError: null });
     try {
       await syncRuntimePreferences();
+      if (!await visible() || !useSettingsStore.getState().modules.weather) return;
       const language = resolveLanguage(useSettingsStore.getState().language);
       const report = await weatherApi.get(language);
       if (useSettingsStore.getState().modules.weather) set({ weather: report });
@@ -126,6 +135,7 @@ export const useInfoStore = create<InfoState>((set, get) => ({
 
   clearWeatherCache: async () => {
     await weatherApi.clearCache();
+    lastWeatherRequest.at = 0;
     set({ weather: null });
   },
 
@@ -143,7 +153,7 @@ export const useInfoStore = create<InfoState>((set, get) => ({
   setManualLocation: async (latitude, longitude, label) => {
     const location = await locationApi.setManual(latitude, longitude, label);
     set({ location, weather: null });
-    await get().loadWeather();
+    await get().loadWeather(true);
   },
 
   clearLocation: async () => {

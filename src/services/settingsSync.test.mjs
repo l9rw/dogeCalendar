@@ -29,7 +29,7 @@ test("settings synchronize across windows without redundant notifications", asyn
   let compiled = ts.transpileModule(source, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 },
   }).outputText;
-  for (const specifier of ["zustand", "zustand/vanilla/shallow", "@tauri-apps/api/core", "../data/colors", "../data/i18n", "../services/modulePreferences"]) {
+  for (const specifier of ["zustand", "zustand/vanilla/shallow", "@tauri-apps/api/core", "../data/colors", "../data/i18n", "../services/modulePreferences", "../services/weatherPresentation"]) {
     const resolved = specifier.startsWith(".")
       ? new URL(`${specifier}.ts`, import.meta.url).href
       : import.meta.resolve(specifier);
@@ -37,6 +37,7 @@ test("settings synchronize across windows without redundant notifications", asyn
   }
   const { useSettingsStore, effectiveAppearance, applyAppearance } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
   assert.equal(useSettingsStore.getState().appearance.colorTheme, "classic");
+  assert.equal(useSettingsStore.getState().calendar.returnToTodayOnFirstOpen, true);
   useSettingsStore.getState().setTheme("dark");
   let notifications = 0;
   const unsubscribe = useSettingsStore.subscribe(() => notifications++);
@@ -137,6 +138,57 @@ test("settings synchronize across windows without redundant notifications", asyn
     for (const key of ["appearance", "calendar", "update"]) assert.equal(after[key], before[key]);
     window.dispatchEvent(new Event("focus"));
     assert.equal(notifications, count + 1);
+  });
+
+  await t.test("personal countdown footer preference defaults on and synchronizes across windows", () => {
+    assert.equal(useSettingsStore.getState().calendar.showNextCountdown, true);
+    useSettingsStore.getState().setCalendarPref("showNextCountdown", false);
+    assert.equal(saved().calendar.showNextCountdown, false);
+    const { showNextCountdown, ...oldCalendar } = saved().calendar;
+    save({ ...saved(), calendar: oldCalendar });
+    storageEvent("calendar-settings");
+    assert.equal(useSettingsStore.getState().calendar.showNextCountdown, true);
+  });
+
+  await t.test("custom year summary persists and synchronizes across windows", () => {
+    const store = useSettingsStore.getState();
+    assert.equal(store.calendar.customYearSummary, false);
+    assert.equal(store.calendar.yearSummaryTemplate, "");
+    const template = "{date:yyyy-MM-dd} {workdays}/{restdays}";
+    store.setCalendarPref("customYearSummary", true);
+    store.setCalendarPref("yearSummaryTemplate", template);
+    assert.equal(saved().calendar.yearSummaryTemplate, template);
+    const before = useSettingsStore.getState();
+    const count = notifications;
+    save({ ...saved(), calendar: { ...before.calendar, yearSummaryTemplate: "Fixed text" } });
+    storageEvent("calendar-settings");
+    assert.equal(useSettingsStore.getState().calendar.yearSummaryTemplate, "Fixed text");
+    assert.equal(useSettingsStore.getState().calendar.customYearSummary, true);
+    assert.equal(useSettingsStore.getState().appearance, before.appearance);
+    assert.equal(notifications, count + 1);
+    window.dispatchEvent(new Event("focus"));
+    assert.equal(notifications, count + 1);
+  });
+
+  await t.test("old or invalid year-summary preferences use defaults and keep empty templates", () => {
+    const { customYearSummary, yearSummaryTemplate, ...oldCalendar } = useSettingsStore.getState().calendar;
+    save({ ...saved(), calendar: oldCalendar });
+    storageEvent("calendar-settings");
+    assert.equal(useSettingsStore.getState().calendar.customYearSummary, false);
+    assert.equal(useSettingsStore.getState().calendar.yearSummaryTemplate, "");
+    for (const invalid of [null, 42, true, {}, []]) {
+      save({ ...saved(), calendar: { ...oldCalendar, customYearSummary: "true", yearSummaryTemplate: invalid } });
+      window.dispatchEvent(new Event("focus"));
+      assert.equal(useSettingsStore.getState().calendar.customYearSummary, false);
+      assert.equal(useSettingsStore.getState().calendar.yearSummaryTemplate, "");
+    }
+    save({ ...saved(), calendar: { ...oldCalendar, customYearSummary: true, yearSummaryTemplate: "" } });
+    storageEvent("calendar-settings");
+    assert.equal(useSettingsStore.getState().calendar.customYearSummary, true);
+    assert.equal(useSettingsStore.getState().calendar.yearSummaryTemplate, "");
+    save({ ...saved(), calendar: { ...oldCalendar, yearSummaryTemplate: "a".repeat(300) } });
+    storageEvent("calendar-settings");
+    assert.equal(useSettingsStore.getState().calendar.yearSummaryTemplate.length, 240);
   });
 
   await t.test("old and invalid palette settings keep classic and existing custom colors", () => {
@@ -260,6 +312,60 @@ test("settings synchronize across windows without redundant notifications", asyn
         for (const key of [`colorTheme.${palette.id}`, `colorTheme.${palette.id}.desc`]) assert.notEqual(t(key), key);
       }
       for (const key of ["appearance.colorTheme", "appearance.colorTheme.desc", "appearance.default", "appearance.resetPalette", "appearance.livePreview", "appearance.openFailed"]) assert.notEqual(t(key), key);
+    }
+  });
+
+  await t.test("daily return setting persists, synchronizes and defaults on for old settings", () => {
+    useSettingsStore.getState().setCalendarPref("returnToTodayOnFirstOpen", false);
+    assert.equal(saved().calendar.returnToTodayOnFirstOpen, false);
+    window.dispatchEvent(new Event("focus"));
+    assert.equal(useSettingsStore.getState().calendar.returnToTodayOnFirstOpen, false);
+    save({ ...saved(), calendar: { ...saved().calendar, returnToTodayOnFirstOpen: true } });
+    storageEvent("calendar-settings");
+    assert.equal(useSettingsStore.getState().calendar.returnToTodayOnFirstOpen, true);
+    const { returnToTodayOnFirstOpen, ...legacyCalendar } = saved().calendar;
+    for (const value of [legacyCalendar, { ...legacyCalendar, returnToTodayOnFirstOpen: "false" }]) {
+      save({ ...saved(), calendar: value });
+      storageEvent("calendar-settings");
+      assert.equal(useSettingsStore.getState().calendar.returnToTodayOnFirstOpen, true);
+    }
+  });
+
+  await t.test("weather units and optional header persist and synchronize without redundant updates", () => {
+    assert.deepEqual(useSettingsStore.getState().weather, { temperatureUnit: "celsius", showInHeader: false });
+    useSettingsStore.getState().setWeatherPref("temperatureUnit", "fahrenheit");
+    useSettingsStore.getState().setWeatherPref("showInHeader", true);
+    assert.deepEqual(saved().weather, { temperatureUnit: "fahrenheit", showInHeader: true });
+    const before = useSettingsStore.getState();
+    const count = notifications;
+    window.dispatchEvent(new Event("focus"));
+    assert.equal(notifications, count);
+    save({ ...saved(), weather: { temperatureUnit: "celsius", showInHeader: false } });
+    storageEvent("calendar-settings");
+    const after = useSettingsStore.getState();
+    assert.deepEqual(after.weather, { temperatureUnit: "celsius", showInHeader: false });
+    for (const key of ["calendar", "appearance", "modules", "setWeatherPref"]) assert.equal(after[key], before[key]);
+    assert.equal(notifications, count + 1);
+    save({ ...saved(), weather: { temperatureUnit: "fahrenheit", showInHeader: true } });
+    document.hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(useSettingsStore.getState(), after);
+    document.hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(useSettingsStore.getState().weather.showInHeader, true);
+    const { weather, ...legacy } = saved();
+    save(legacy);
+    window.dispatchEvent(new Event("focus"));
+    assert.deepEqual(useSettingsStore.getState().weather, { temperatureUnit: "celsius", showInHeader: false });
+  });
+
+  await t.test("daily return control has bilingual labels", async () => {
+    const { translator } = await import("../data/i18n.ts");
+    for (const language of ["zh_CN", "en_US"]) {
+      const { t } = translator(language);
+      for (const key of ["calendar.returnToTodayOnFirstOpen", "calendar.returnToTodayOnFirstOpenHint"]) {
+        assert.notEqual(t(key), key);
+      }
     }
   });
 });

@@ -94,6 +94,7 @@ pub struct AppState {
     // Last global-shortcut registration error (None when registered cleanly).
     // Surfaced to the UI so a conflict is visible without disabling the app.
     pub global_shortcut_error: Mutex<Option<String>>,
+    pub wake_shortcut: crate::wake_shortcut::Runtime,
 }
 
 impl AppState {
@@ -122,6 +123,7 @@ impl AppState {
             network_enabled: Arc::new(AtomicBool::new(network_enabled)),
             weather_task: WeatherTaskSlot::new(),
             global_shortcut_error: Mutex::new(None),
+            wake_shortcut: crate::wake_shortcut::Runtime::default(),
         }
     }
 

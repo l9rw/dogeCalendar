@@ -1,11 +1,14 @@
+use std::collections::HashMap;
 use std::time::Duration;
 
+use chrono::{Local, NaiveDate, TimeZone};
 use keyring::Entry;
 use reqwest::{redirect::Policy, Client, Url};
 use serde::Deserialize;
 use serde_json::json;
 
-use crate::domain::{CountdownRecord, DeliveryResult, NotificationConfig, StoreData};
+use crate::domain::{CountdownRecord, DeliveryResult, MissedPolicy, NotificationConfig, StoreData};
+use crate::services::recurrence::{next_occurrence, previous_occurrence, Repeat};
 use crate::services::store::Store;
 
 pub trait SecretStore: Send + Sync {
@@ -28,7 +31,6 @@ impl SecretStore for OsSecretStore {
 
 const SERVICE: &str = "dogeCalendar.countdown";
 pub const MAX_EVENTS: usize = 100;
-const REMINDER_LEAD_SECONDS: i64 = 60;
 const MAX_RESPONSE_BYTES: usize = 64 * 1024;
 
 pub fn credential(service: &str) -> Result<Entry, String> {
@@ -69,6 +71,133 @@ pub fn validate_target(target_at: i64, now: i64) -> Result<(), String> {
         return Err("Target time must be in the future and no later than year 9999".into());
     }
     Ok(())
+}
+
+pub fn validate_schedule(target_at: i64, repeat: Repeat, lead_seconds: i64, now: i64) -> Result<(), String> {
+    if !matches!(lead_seconds, 0 | 60 | 300 | 900 | 86400) {
+        return Err("Invalid reminder lead time".into());
+    }
+    if target_at > 253_402_300_799
+        || (repeat == Repeat::None && validate_target(target_at, now).is_err())
+        || next_occurrence(target_at, repeat, now).is_none()
+    {
+        return Err("Target must have a future occurrence no later than year 9999".into());
+    }
+    Ok(())
+}
+
+pub fn save_event(store: &Store, id: Option<String>, title: String, target_at: i64,
+    language: String, lead_seconds: i64, repeat: Repeat, missed_policy: MissedPolicy, now: i64,
+) -> Result<bool, String> {
+    validate_title(&title)?;
+    if language != "zh" && language != "en" {
+        return Err("Language must be zh or en".into());
+    }
+    validate_schedule(target_at, repeat, lead_seconds, now)?;
+    let editing = id.is_some();
+    let id = id.unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    {
+        let data = store.data.lock().map_err(|_| "Store unavailable")?;
+        if data.countdowns.iter().any(|event| event.id == id && event.title == title
+            && event.target_at == target_at && event.language == language
+            && event.lead_seconds == lead_seconds && event.repeat == repeat
+            && event.missed_policy == missed_policy) {
+            return Ok(false);
+        }
+    }
+    store.transaction(|data| {
+        if let Some(event) = data.countdowns.iter_mut().find(|event| event.id == id) {
+            let rescheduled = event.target_at != target_at || event.repeat != repeat
+                || event.lead_seconds != lead_seconds;
+            event.generation = event.generation.wrapping_add(1);
+            event.title = title;
+            event.language = language;
+            event.target_at = target_at;
+            event.repeat = repeat;
+            event.lead_seconds = lead_seconds;
+            event.missed_policy = missed_policy;
+            if rescheduled {
+                event.scheduled_from = now;
+                event.last_processed_at = previous_occurrence(target_at, repeat, now.saturating_sub(1));
+                event.reminded_at = None;
+                event.missed = false;
+                event.delivery_results.clear();
+            } else {
+                for result in &mut event.delivery_results {
+                    if result.status == "pending" { result.status = "failed:interrupted".into(); }
+                }
+            }
+        } else {
+            if editing { return Err("Countdown event no longer exists".into()); }
+            if data.countdowns.len() >= MAX_EVENTS { return Err("At most 100 countdown events are allowed".into()); }
+            data.countdowns.push(CountdownRecord {
+                id, title, target_at, language, lead_seconds, repeat, missed_policy,
+                missed: false, scheduled_from: now,
+                last_processed_at: previous_occurrence(target_at, repeat, now.saturating_sub(1)),
+                reminded_at: None, delivery_results: Vec::new(), generation: 0,
+            });
+        }
+        Ok(true)
+    })
+}
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct CountdownOccurrence {
+    pub id: String,
+    pub title: String,
+    pub target_at: i64,
+}
+
+#[derive(Debug, serde::Serialize)]
+pub struct CountdownCalendar {
+    pub occurrences: Vec<CountdownOccurrence>,
+    pub next: Option<CountdownOccurrence>,
+}
+
+pub fn calendar(events: &[CountdownRecord], start: &str, end: &str, now: i64) -> Result<CountdownCalendar, String> {
+    let parse = |value: &str| -> Result<NaiveDate, String> {
+        let date = NaiveDate::parse_from_str(value, "%Y-%m-%d").map_err(|_| "Invalid local date")?;
+        if date.format("%Y-%m-%d").to_string() != value { return Err("Invalid local date".into()); }
+        Ok(date)
+    };
+    let start = parse(start)?;
+    let end = parse(end)?;
+    if end < start || (end - start).num_days() >= 62 { return Err("Calendar range must contain 1 to 62 days".into()); }
+    // Use a UTC envelope then filter local dates: midnight can be ambiguous or absent
+    // in real time zones, and a local day need not contain 86400 seconds.
+    let lower = start.and_hms_opt(0, 0, 0).ok_or("Invalid date")?.and_utc().timestamp() - 86400;
+    let upper = end.succ_opt().ok_or("Invalid date")?.and_hms_opt(0, 0, 0).ok_or("Invalid date")?.and_utc().timestamp() + 86400;
+    let mut occurrences = Vec::new();
+    let mut next: Option<CountdownOccurrence> = None;
+    for event in events {
+        let occurrence = |target_at| CountdownOccurrence { id: event.id.clone(), title: event.title.clone(), target_at };
+        if let Some(at) = next_occurrence(event.target_at, event.repeat, now) {
+            if next.as_ref().is_none_or(|old| (at, &event.id) < (old.target_at, &old.id)) {
+                next = Some(occurrence(at));
+            }
+        }
+        let mut cursor = lower;
+        while let Some(at) = next_occurrence(event.target_at, event.repeat, cursor) {
+            if at >= upper { break; }
+            if let Some(date) = Local.timestamp_opt(at, 0).single().map(|date| date.date_naive()) {
+                if date >= start && date <= end { occurrences.push(occurrence(at)); }
+            }
+            let Some(after) = at.checked_add(1) else { break; };
+            cursor = after;
+        }
+    }
+    occurrences.sort_by(|a, b| (a.target_at, &a.id).cmp(&(b.target_at, &b.id)));
+    Ok(CountdownCalendar { occurrences, next })
+}
+
+pub fn clear_expired(store: &Store, now: i64) -> Result<usize, String> {
+    let expired = |event: &CountdownRecord| next_occurrence(event.target_at, event.repeat, now).is_none();
+    if !store.data.lock().map_err(|_| "Store unavailable")?.countdowns.iter().any(expired) { return Ok(0); }
+    store.transaction(|data| {
+        let before = data.countdowns.len();
+        data.countdowns.retain(|event| !expired(event));
+        Ok(before - data.countdowns.len())
+    })
 }
 
 pub fn parse_bark_server(server: &str) -> Result<Url, String> {
@@ -227,10 +356,91 @@ pub fn config_snapshot(data: &StoreData) -> NotificationConfig {
     data.notification_config.clone()
 }
 
-pub fn should_claim(event: &CountdownRecord, now: i64) -> bool {
-    event.reminded_at.is_none()
-        && event.target_at > now
-        && event.target_at.saturating_sub(now) <= REMINDER_LEAD_SECONDS
+fn processed_at(event: &CountdownRecord) -> Option<i64> {
+    event.last_processed_at.or_else(|| event.reminded_at.map(|_| event.target_at))
+}
+
+#[derive(Default)]
+pub struct Scheduler {
+    cache: HashMap<String, (u64, Option<i64>, Option<i64>)>,
+    last_tick: Option<i64>,
+    cache_refreshed_at: Option<i64>,
+}
+
+pub struct ClaimBatch {
+    pub events: Vec<CountdownRecord>,
+    pub changed: bool,
+}
+
+impl Scheduler {
+    pub fn tick(&mut self, store: &Store, now: i64) -> Result<ClaimBatch, String> {
+        let interrupted = self.last_tick.is_none_or(|last| now < last || now.saturating_sub(last) > 2);
+        // Rebuild after clock jumps/suspension and at most once per minute otherwise.
+        // This also bounds timezone-rule changes without converting every event each poll.
+        if interrupted || self.cache_refreshed_at.is_none_or(|last| now.saturating_sub(last) >= 60) {
+            self.cache.clear();
+            self.cache_refreshed_at = Some(now);
+        }
+        let mut updates = Vec::new();
+        {
+            let data = store.data.lock().map_err(|_| "Store unavailable")?;
+            self.cache.retain(|id, _| data.countdowns.iter().any(|event| &event.id == id));
+            for event in &data.countdowns {
+                let processed = processed_at(event);
+                let entry = self.cache.entry(event.id.clone()).or_insert((u64::MAX, None, None));
+                if entry.0 != event.generation || entry.1 != processed {
+                    let cursor = processed.map_or(event.scheduled_from, |at| at.saturating_add(1));
+                    *entry = (event.generation, processed,
+                        next_occurrence(event.target_at, event.repeat, cursor));
+                }
+                let Some(mut at) = entry.2 else { continue; };
+                let due = at.saturating_sub(event.lead_seconds);
+                if due > now { continue; }
+                // Overlapping lead windows must not skip the first imminent occurrence.
+                // Only a genuine interruption coalesces an overdue backlog to its latest item.
+                if interrupted && now > due && (event.scheduled_from < due || now > at) {
+                    let Some(latest) = previous_occurrence(event.target_at, event.repeat, now.saturating_add(event.lead_seconds)) else { continue; };
+                    at = latest;
+                }
+                if processed.is_some_and(|old| at <= old) || at < event.scheduled_from { continue; }
+                let reminder = at.saturating_sub(event.lead_seconds);
+                let missed = interrupted && now > reminder && (now > at || event.scheduled_from < reminder);
+                updates.push((event.id.clone(), event.generation, processed, at, missed));
+            }
+        }
+        if updates.is_empty() {
+            self.last_tick = Some(now);
+            return Ok(ClaimBatch { events: Vec::new(), changed: false });
+        }
+        let batch = store.transaction(|data| {
+            let config = data.notification_config.clone();
+            let mut events = Vec::new();
+            let mut changed = false;
+            for (id, generation, processed, at, missed) in &updates {
+                let Some(event) = data.countdowns.iter_mut().find(|event| &event.id == id
+                    && event.generation == *generation && processed_at(event) == *processed) else { continue; };
+                event.last_processed_at = Some(*at);
+                event.generation = event.generation.wrapping_add(1);
+                event.missed = *missed;
+                event.reminded_at = None;
+                event.delivery_results.clear();
+                changed = true;
+                if *missed && event.missed_policy == MissedPolicy::Silent { continue; }
+                event.reminded_at = Some(now);
+                event.delivery_results.push(DeliveryResult { channel: "system".into(), status: "pending".into() });
+                if config.bark_enabled {
+                    event.delivery_results.push(DeliveryResult { channel: "bark".into(), status: "pending".into() });
+                }
+                if config.serverchan_enabled {
+                    event.delivery_results.push(DeliveryResult { channel: "serverchan".into(), status: "pending".into() });
+                }
+                events.push(event.clone());
+            }
+            Ok(ClaimBatch { events, changed })
+        })?;
+        self.last_tick = Some(now);
+        Ok(batch)
+    }
 }
 
 pub fn claim_is_current(store: &Store, claimed: &CountdownRecord) -> bool {
@@ -239,50 +449,15 @@ pub fn claim_is_current(store: &Store, claimed: &CountdownRecord) -> bool {
             event.id == claimed.id
                 && event.generation == claimed.generation
                 && event.reminded_at == claimed.reminded_at
+                && event.last_processed_at == claimed.last_processed_at
                 && claimed.reminded_at.is_some()
         })
     })
 }
 
-pub fn claim_due(store: &Store, now: i64) -> Result<Vec<CountdownRecord>, String> {
-    let has_due = {
-        let data = store.data.lock().map_err(|_| "Store unavailable")?;
-        data.countdowns.iter().any(|event| should_claim(event, now))
-    };
-    if !has_due {
-        return Ok(Vec::new());
-    }
-    let due = store.transaction(|data| {
-        let config = data.notification_config.clone();
-        let claimed = data
-            .countdowns
-            .iter_mut()
-            .filter(|event| should_claim(event, now))
-            .map(|event| {
-                event.reminded_at = Some(now);
-                event.delivery_results.clear();
-                event.delivery_results.push(DeliveryResult {
-                    channel: "system".into(),
-                    status: "pending".into(),
-                });
-                if config.bark_enabled {
-                    event.delivery_results.push(DeliveryResult {
-                        channel: "bark".into(),
-                        status: "pending".into(),
-                    });
-                }
-                if config.serverchan_enabled {
-                    event.delivery_results.push(DeliveryResult {
-                        channel: "serverchan".into(),
-                        status: "pending".into(),
-                    });
-                }
-                event.clone()
-            })
-            .collect::<Vec<_>>();
-        Ok(claimed)
-    })?;
-    Ok(due)
+#[cfg(test)]
+fn claim_due(store: &Store, now: i64) -> Result<Vec<CountdownRecord>, String> {
+    Ok(Scheduler::default().tick(store, now)?.events)
 }
 
 pub fn reconcile_interrupted(store: &Store) -> Result<bool, String> {
@@ -379,9 +554,9 @@ pub fn format_reminder_body(language: &str, target_at: i64) -> String {
         .map(|date| date.format("%Y-%m-%d %H:%M").to_string())
         .unwrap_or_else(|| target_at.to_string());
     if language == "zh" {
-        format!("事件将在 {display} 开始")
+        format!("事件时间：{display}")
     } else {
-        format!("Event starts at {display}")
+        format!("Event time: {display}")
     }
 }
 
@@ -392,22 +567,14 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
-    fn claim_boundary_skips_expired_and_claims_within_last_minute() {
-        let mut event = CountdownRecord {
-            id: "id".into(),
-            title: "test".into(),
-            target_at: 1060,
-            language: "en".into(),
-            reminded_at: None,
-            delivery_results: Vec::new(),
-            generation: 0,
-        };
-        assert!(!should_claim(&event, 999));
-        assert!(should_claim(&event, 1000));
-        assert!(should_claim(&event, 1059));
-        assert!(!should_claim(&event, 1060));
-        event.reminded_at = Some(1000);
-        assert!(!should_claim(&event, 1001));
+    fn schedule_validation_checks_lead_and_allows_past_recurring_seeds() {
+        assert!(validate_schedule(1000, Repeat::None, 60, 1001).is_err());
+        assert!(validate_schedule(1000, Repeat::Daily, 60, 1001).is_ok());
+        assert!(validate_schedule(-2_208_988_800, Repeat::Yearly, 60, 1_790_000_000).is_ok());
+        for lead in [0, 60, 300, 900, 86400] {
+            assert!(validate_schedule(2000, Repeat::None, lead, 1000).is_ok());
+        }
+        assert!(validate_schedule(2000, Repeat::None, 30, 1000).is_err());
     }
 
     fn temp_store() -> (Store, PathBuf) {
@@ -435,6 +602,8 @@ mod tests {
                     reminded_at: None,
                     delivery_results: Vec::new(),
                     generation: 1,
+                    lead_seconds: 60, repeat: Repeat::None, missed_policy: MissedPolicy::Silent,
+                    missed: false, last_processed_at: None, scheduled_from: 0,
                 });
                 Ok(())
             })
@@ -449,7 +618,7 @@ mod tests {
         assert!(record_result(
             &store,
             "a",
-            1,
+            claimed[0].generation,
             1000,
             DeliveryResult {
                 channel: "system".into(),
@@ -460,7 +629,7 @@ mod tests {
         assert!(!record_result(
             &store,
             "deleted",
-            1,
+            claimed[0].generation,
             1000,
             DeliveryResult {
                 channel: "system".into(),
@@ -481,7 +650,7 @@ mod tests {
         assert!(!record_result(
             &store,
             "a",
-            1,
+            claimed[0].generation,
             1000,
             DeliveryResult {
                 channel: "system".into(),
@@ -492,7 +661,7 @@ mod tests {
         assert!(record_result(
             &store,
             "a",
-            2,
+            claimed[0].generation + 1,
             2000,
             DeliveryResult {
                 channel: "bark".into(),
@@ -512,7 +681,7 @@ mod tests {
         assert!(!record_result(
             &store,
             "a",
-            2,
+            claimed[0].generation + 1,
             2000,
             DeliveryResult {
                 channel: "bark".into(),
@@ -536,6 +705,8 @@ mod tests {
                     reminded_at: None,
                     delivery_results: Vec::new(),
                     generation: 0,
+                    lead_seconds: 60, repeat: Repeat::None, missed_policy: MissedPolicy::Silent,
+                    missed: false, last_processed_at: None, scheduled_from: 0,
                 });
                 Ok(())
             })
@@ -567,6 +738,8 @@ mod tests {
             data.countdowns.push(CountdownRecord {
                 id: "pending".into(), title: "Pending".into(), target_at: 1060, language: "en".into(),
                 reminded_at: Some(1000), generation: 0,
+                lead_seconds: 60, repeat: Repeat::None, missed_policy: MissedPolicy::Silent,
+                missed: false, last_processed_at: None, scheduled_from: 0,
                 delivery_results: vec![DeliveryResult { channel: "system".into(), status: "pending".into() }],
             });
             Ok(())
@@ -575,6 +748,278 @@ mod tests {
         assert_eq!(store.data.lock().unwrap().countdowns[0].delivery_results[0].status, "failed:interrupted");
         assert!(!reconcile_interrupted(&store).unwrap());
         assert!(claim_due(&store, 1001).unwrap().is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn add_event(store: &Store, target: i64, lead: i64, repeat: Repeat, policy: MissedPolicy, now: i64) -> String {
+        save_event(store, None, "Event".into(), target, "en".into(), lead, repeat, policy, now).unwrap();
+        store.data.lock().unwrap().countdowns.last().unwrap().id.clone()
+    }
+
+    #[test]
+    fn migration_defaults_old_reminded_events_and_round_trips_new_fields() {
+        let old: CountdownRecord = serde_json::from_str(r#"{"id":"old","title":"Old","target_at":1060,"language":"en","reminded_at":1000}"#).unwrap();
+        assert_eq!(old.lead_seconds, 60);
+        assert_eq!(old.repeat, Repeat::None);
+        assert_eq!(old.missed_policy, MissedPolicy::Silent);
+        assert!(!old.missed);
+        assert_eq!(processed_at(&old), Some(1060));
+        let (store, dir) = temp_store();
+        store.transaction(|data| { data.countdowns.push(old); Ok(()) }).unwrap();
+        assert!(!Scheduler::default().tick(&store, 1040).unwrap().changed);
+        add_event(&store, 2000, 300, Repeat::Weekly, MissedPolicy::Once, 1500);
+        drop(store);
+        let reopened = Store::open(dir.clone());
+        let event = reopened.data.lock().unwrap().countdowns[1].clone();
+        assert_eq!(event.lead_seconds, 300);
+        assert_eq!(event.repeat, Repeat::Weekly);
+        assert_eq!(event.missed_policy, MissedPolicy::Once);
+        assert_eq!(event.scheduled_from, 1500);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn immediate_lead_and_exact_zero_lead_claim_once_without_idle_writes() {
+        let (store, dir) = temp_store();
+        add_event(&store, 1060, 60, Repeat::None, MissedPolicy::Silent, 1030);
+        let mut scheduler = Scheduler::default();
+        let batch = scheduler.tick(&store, 1031).unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert!(!batch.events[0].missed);
+        add_event(&store, 1100, 0, Repeat::None, MissedPolicy::Silent, 1032);
+        assert!(!scheduler.tick(&store, 1099).unwrap().changed);
+        let batch = scheduler.tick(&store, 1100).unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert!(!batch.events[0].missed);
+        let before = std::fs::read(dir.join("calendar-data.json")).unwrap();
+        for now in 1100..1120 { assert!(!scheduler.tick(&store, now).unwrap().changed); }
+        assert_eq!(before, std::fs::read(dir.join("calendar-data.json")).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn sleep_crossing_reminder_before_target_obeys_each_missed_policy() {
+        for policy in [MissedPolicy::Silent, MissedPolicy::Once] {
+            let (store, dir) = temp_store();
+            add_event(&store, 1060, 60, Repeat::None, policy, 900);
+            let mut scheduler = Scheduler::default();
+            assert!(!scheduler.tick(&store, 999).unwrap().changed);
+            let batch = scheduler.tick(&store, 1020).unwrap();
+            assert!(batch.changed);
+            assert_eq!(batch.events.len(), usize::from(policy == MissedPolicy::Once));
+            let event = store.data.lock().unwrap().countdowns[0].clone();
+            assert!(event.missed);
+            assert_eq!(event.last_processed_at, Some(1060));
+            assert!(!scheduler.tick(&store, 1061).unwrap().changed);
+            drop(store);
+            let reopened = Store::open(dir.clone());
+            reconcile_interrupted(&reopened).unwrap();
+            assert!(!Scheduler::default().tick(&reopened, 1040).unwrap().changed);
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn active_polling_jitter_is_on_time_but_sleep_and_restart_are_missed() {
+        for lead in [0, 60] {
+            let (store, dir) = temp_store();
+            add_event(&store, 1060, lead, Repeat::None, MissedPolicy::Silent, 900);
+            let mut scheduler = Scheduler::default();
+            let due = 1060 - lead;
+            assert!(!scheduler.tick(&store, due - 1).unwrap().changed);
+            let batch = scheduler.tick(&store, due + 1).unwrap();
+            assert_eq!(batch.events.len(), 1);
+            assert!(!batch.events[0].missed);
+            assert!(!scheduler.tick(&store, due + 2).unwrap().changed);
+            std::fs::remove_dir_all(dir).unwrap();
+
+            for restart in [false, true] {
+                let (store, dir) = temp_store();
+                add_event(&store, 1060, lead, Repeat::None, MissedPolicy::Silent, 900);
+                let mut scheduler = Scheduler::default();
+                if !restart { assert!(!scheduler.tick(&store, due - 10).unwrap().changed); }
+                let batch = scheduler.tick(&store, due + 1).unwrap();
+                assert!(batch.changed);
+                assert!(batch.events.is_empty());
+                assert!(store.data.lock().unwrap().countdowns[0].missed);
+                std::fs::remove_dir_all(dir).unwrap();
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_leads_claim_imminent_first_and_do_not_skip_during_active_polling() {
+        let (store, dir) = temp_store();
+        let seed = Local.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).single().unwrap().timestamp();
+        let tomorrow = next_occurrence(seed, Repeat::Daily, seed + 1).unwrap();
+        let later = next_occurrence(seed, Repeat::Daily, tomorrow + 1).unwrap();
+        add_event(&store, seed, 86400, Repeat::Daily, MissedPolicy::Once, tomorrow - 30);
+        let mut scheduler = Scheduler::default();
+        let initial = scheduler.tick(&store, tomorrow - 29).unwrap();
+        assert_eq!(initial.events.len(), 1);
+        assert_eq!(initial.events[0].last_processed_at, Some(tomorrow));
+        assert!(!initial.events[0].missed);
+        assert!(!scheduler.tick(&store, tomorrow - 1).unwrap().changed);
+        let next = scheduler.tick(&store, tomorrow + 1).unwrap();
+        assert_eq!(next.events.len(), 1);
+        assert_eq!(next.events[0].last_processed_at, Some(later));
+        assert!(!next.events[0].missed);
+        std::fs::remove_dir_all(dir).unwrap();
+
+        let (store, dir) = temp_store();
+        add_event(&store, seed, 86400, Repeat::Daily, MissedPolicy::Once, seed - 3600);
+        let mut scheduler = Scheduler::default();
+        let initial = scheduler.tick(&store, seed).unwrap();
+        assert_eq!(initial.events[0].last_processed_at, Some(seed));
+        let next = scheduler.tick(&store, seed + 1).unwrap();
+        assert_eq!(next.events[0].last_processed_at, Some(tomorrow));
+        assert!(!next.events[0].missed);
+        let wake = later + 10;
+        let catch_up = scheduler.tick(&store, wake).unwrap();
+        assert_eq!(catch_up.events.len(), 1);
+        assert_eq!(catch_up.events[0].last_processed_at,
+            previous_occurrence(seed, Repeat::Daily, wake + 86400));
+        assert!(catch_up.events[0].missed);
+        assert!(!scheduler.tick(&store, wake + 1).unwrap().changed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn recurrence_cache_is_bounded_and_invalidated_after_clock_jumps() {
+        let (store, dir) = temp_store();
+        let id = add_event(&store, 2000, 0, Repeat::Daily, MissedPolicy::Silent, 900);
+        let mut scheduler = Scheduler::default();
+        assert!(!scheduler.tick(&store, 1000).unwrap().changed);
+        // A changed timezone can make a previously cached occurrence stale in either
+        // direction; inject that stale value without changing this process's timezone.
+        scheduler.cache.get_mut(&id).unwrap().2 = Some(5000);
+        for now in 1001..1060 { assert!(!scheduler.tick(&store, now).unwrap().changed); }
+        assert_eq!(scheduler.cache[&id].2, Some(5000));
+        assert!(!scheduler.tick(&store, 1060).unwrap().changed);
+        assert_eq!(scheduler.cache[&id].2, Some(2000));
+        scheduler.cache.get_mut(&id).unwrap().2 = Some(5000);
+        assert!(!scheduler.tick(&store, 1059).unwrap().changed);
+        assert_eq!(scheduler.cache[&id].2, Some(2000));
+        scheduler.cache.get_mut(&id).unwrap().2 = Some(5000);
+        assert!(!scheduler.tick(&store, 1100).unwrap().changed);
+        assert_eq!(scheduler.cache[&id].2, Some(2000));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn reminder_body_uses_neutral_wording_for_elapsed_occurrences() {
+        let display = Local.timestamp_opt(1000, 0).single().unwrap().format("%Y-%m-%d %H:%M").to_string();
+        assert_eq!(format_reminder_body("en", 1000), format!("Event time: {display}"));
+        assert_eq!(format_reminder_body("zh", 1000), format!("事件时间：{display}"));
+    }
+
+    #[test]
+    fn repeats_skip_sleep_backlog_preserve_seed_and_dedup_on_restart() {
+        let (store, dir) = temp_store();
+        let seed = Local.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).single().unwrap().timestamp();
+        add_event(&store, seed, 60, Repeat::Daily, MissedPolicy::Once, seed - 3600);
+        let wake = Local.with_ymd_and_hms(2026, 12, 5, 12, 5, 0).single().unwrap().timestamp();
+        let batch = Scheduler::default().tick(&store, wake).unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert!(batch.events[0].missed);
+        assert_eq!(batch.events[0].target_at, seed);
+        assert_eq!(batch.events[0].last_processed_at, Some(wake - 300));
+        let claimed = batch.events[0].clone();
+        drop(store);
+        let reopened = Store::open(dir.clone());
+        assert!(reconcile_interrupted(&reopened).unwrap());
+        assert!(!Scheduler::default().tick(&reopened, wake + 1).unwrap().changed);
+        let next = next_occurrence(seed, Repeat::Daily, wake).unwrap();
+        let later = Scheduler::default().tick(&reopened, next - 60).unwrap();
+        assert_eq!(later.events.len(), 1);
+        assert!(!later.events[0].missed);
+        assert!(!claim_is_current(&reopened, &claimed));
+        assert!(!record_result(&reopened, &claimed.id, claimed.generation, claimed.reminded_at.unwrap(),
+            DeliveryResult { channel: "system".into(), status: "sent".into() }).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn rescheduling_clears_history_but_title_edit_preserves_processed_occurrence() {
+        let (store, dir) = temp_store();
+        let id = add_event(&store, 1060, 60, Repeat::None, MissedPolicy::Once, 900);
+        let mut scheduler = Scheduler::default();
+        let old = scheduler.tick(&store, 1000).unwrap().events.remove(0);
+        save_event(&store, Some(id.clone()), "Renamed".into(), 1060, "en".into(), 60, Repeat::None, MissedPolicy::Once, 1001).unwrap();
+        assert!(!claim_is_current(&store, &old));
+        assert_eq!(store.data.lock().unwrap().countdowns[0].delivery_results[0].status, "failed:interrupted");
+        assert!(!scheduler.tick(&store, 1001).unwrap().changed);
+        save_event(&store, Some(id), "Renamed".into(), 2000, "en".into(), 0, Repeat::None, MissedPolicy::Once, 1002).unwrap();
+        let event = store.data.lock().unwrap().countdowns[0].clone();
+        assert!(event.reminded_at.is_none());
+        assert!(event.last_processed_at.is_none());
+        assert!(!event.missed);
+        assert!(event.delivery_results.is_empty());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn creating_from_past_seed_skips_history_and_noop_save_does_not_write() {
+        let (store, dir) = temp_store();
+        let seed = Local.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).single().unwrap().timestamp();
+        let now = Local.with_ymd_and_hms(2026, 12, 5, 11, 59, 30).single().unwrap().timestamp();
+        let id = add_event(&store, seed, 60, Repeat::Daily, MissedPolicy::Once, now);
+        let before = std::fs::read(dir.join("calendar-data.json")).unwrap();
+        assert!(!save_event(&store, Some(id), "Event".into(), seed, "en".into(), 60,
+            Repeat::Daily, MissedPolicy::Once, now).unwrap());
+        assert_eq!(before, std::fs::read(dir.join("calendar-data.json")).unwrap());
+        let batch = Scheduler::default().tick(&store, now).unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert!(!batch.events[0].missed);
+        assert_eq!(batch.events[0].last_processed_at, Some(now + 30));
+        assert_eq!(batch.events[0].target_at, seed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn failed_claim_persistence_keeps_occurrence_unprocessed_and_retries() {
+        let (store, dir) = temp_store();
+        add_event(&store, 1060, 60, Repeat::None, MissedPolicy::Silent, 900);
+        let main = dir.join("calendar-data.json");
+        std::fs::remove_file(&main).unwrap();
+        std::fs::create_dir(&main).unwrap();
+        let mut scheduler = Scheduler::default();
+        assert!(scheduler.tick(&store, 1000).is_err());
+        assert!(store.data.lock().unwrap().countdowns[0].last_processed_at.is_none());
+        std::fs::remove_dir(&main).unwrap();
+        assert_eq!(scheduler.tick(&store, 1000).unwrap().events.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_removes_only_expired_terminal_records() {
+        let (store, dir) = temp_store();
+        add_event(&store, 1000, 60, Repeat::None, MissedPolicy::Silent, 900);
+        add_event(&store, 1000, 60, Repeat::Daily, MissedPolicy::Silent, 900);
+        add_event(&store, 2000, 60, Repeat::None, MissedPolicy::Silent, 900);
+        assert_eq!(clear_expired(&store, 1001).unwrap(), 1);
+        assert_eq!(store.data.lock().unwrap().countdowns.len(), 2);
+        assert_eq!(clear_expired(&store, 1001).unwrap(), 0);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn calendar_expands_repeats_inclusive_local_dates_and_next_ignores_range() {
+        let (store, dir) = temp_store();
+        let at = |day, h, m, s| Local.with_ymd_and_hms(2026, 12, day, h, m, s).single().unwrap().timestamp();
+        add_event(&store, at(1, 0, 0, 0), 60, Repeat::Daily, MissedPolicy::Silent, at(1, 0, 0, 0) - 1);
+        add_event(&store, at(3, 23, 59, 59), 0, Repeat::None, MissedPolicy::Silent, at(1, 0, 0, 0));
+        let data = store.data.lock().unwrap();
+        let result = calendar(&data.countdowns, "2026-12-02", "2026-12-03", at(5, 0, 0, 0)).unwrap();
+        assert_eq!(result.occurrences.iter().map(|item| item.target_at).collect::<Vec<_>>(),
+            vec![at(2, 0, 0, 0), at(3, 0, 0, 0), at(3, 23, 59, 59)]);
+        assert_eq!(result.next.unwrap().target_at, at(5, 0, 0, 0));
+        assert!(calendar(&data.countdowns, "2026-12-1", "2026-12-03", 0).is_err());
+        assert!(calendar(&data.countdowns, "2026-12-03", "2026-12-02", 0).is_err());
+        assert!(calendar(&data.countdowns, "2026-12-01", "2027-02-01", 0).is_err());
+        assert!(calendar(&[], "2026-12-01", "2027-01-31", 0).is_ok());
+        assert!(calendar(&[], "2026-12-01", "2026-12-01", 0).unwrap().next.is_none());
+        drop(data);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

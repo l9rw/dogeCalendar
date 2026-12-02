@@ -8,6 +8,9 @@ import { translator, type Language } from "../data/i18n";
 import { autostartApi, locationApi, type LocationCandidate, type UpdateStatus, type UpdateCheck } from "../services/ipc";
 import { StorageNotice } from "./StorageNotice";
 import { CountdownSettings } from "./CountdownSettings";
+import { YearSummarySettings } from "./YearSummary";
+import { GlobalShortcutSettings } from "./GlobalShortcutSettings";
+import type { HolidayYears } from "../services/calendarData";
 
 type MenuBarStyle = "calendar" | "date" | "weekday_date";
 type View = "menu" | "calendar" | "language" | "menubar" | "taskbarDate" | "location" | "update" | "modules" | "countdown";
@@ -101,6 +104,9 @@ export function SettingsPanel({
   updateRelease,
   updateError,
   initialView,
+  holidayYears,
+  countdownDate,
+  nextEvent,
 }: {
   onClose: () => void;
   onOpenAppearance: () => Promise<void>;
@@ -111,7 +117,10 @@ export function SettingsPanel({
   updateStatus: UpdateStatus;
   updateRelease: UpdateCheck["release"];
   updateError: string;
-  initialView?: "menu" | "update" | "countdown";
+  initialView?: "menu" | "update" | "countdown" | "modules";
+  holidayYears: HolidayYears;
+  countdownDate?: string;
+  nextEvent: string;
 }) {
   const isMac = document.documentElement.dataset.platform === "macos";
   const isWindows = document.documentElement.dataset.platform === "windows";
@@ -125,12 +134,6 @@ export function SettingsPanel({
   const [clockTakeover, setClockTakeover] = useState(true);
   const [entryBusy, setEntryBusy] = useState(false);
   const [trayError, setTrayError] = useState("");
-  const [globalShortcut, setGlobalShortcut] = useState<{ enabled: boolean; shortcut: string; error?: string | null } | null>(null);
-  const [shortcutError, setShortcutError] = useState("");
-  useEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
-    void invoke<{ enabled: boolean; shortcut: string; error?: string | null }>("global_shortcut_get").then(setGlobalShortcut).catch((error) => setShortcutError(String(error)));
-  }, []);
   useEffect(() => {
     if (isWindows) void invoke<boolean>("fallback_tray_get").then(setFallbackTray).catch((error) => setTrayError(String(error)));
     if (isWindows) void invoke<boolean>("taskbar_clock_takeover_get").then(setClockTakeover).catch((error) => setTrayError(String(error)));
@@ -226,6 +229,8 @@ export function SettingsPanel({
       ) : view === "calendar" ? (
         <>
           <BackRow onBack={back} />
+          <YearSummarySettings holidayYears={holidayYears} nextEvent={nextEvent} />
+          <div className="settings-divider" />
           <div className="settings-section">
             <span className="section-label">{t("calendar.startWeekOn")}</span>
             <select
@@ -239,18 +244,17 @@ export function SettingsPanel({
           <div className="settings-divider" />
           <Toggle label={t("calendar.showLunar")} checked={store.calendar.showLunar} onChange={(value) => store.setCalendarPref("showLunar", value)} />
           <Toggle label={t("calendar.showHolidays")} checked={store.calendar.showHolidays} onChange={(value) => store.setCalendarPref("showHolidays", value)} />
+          <Toggle label={t("countdown.showNext")} checked={store.calendar.showNextCountdown} onChange={(value) => store.setCalendarPref("showNextCountdown", value)} />
           <Toggle label={t("calendar.showWeekNumbers")} checked={store.calendar.showWeekNumbers} onChange={(value) => store.setCalendarPref("showWeekNumbers", value)} />
+          <Toggle label={t("calendar.returnToTodayOnFirstOpen")} checked={store.calendar.returnToTodayOnFirstOpen} onChange={(value) => store.setCalendarPref("returnToTodayOnFirstOpen", value)} />
+          <p className="settings-description">{t("calendar.returnToTodayOnFirstOpenHint")}</p>
           <Toggle label={t("calendar.keyboardShortcut")} checked={store.calendar.keyboardShortcut} onChange={(value) => store.setCalendarPref("keyboardShortcut", value)} />
-          {globalShortcut && <Toggle label={t("calendar.globalShortcut")} checked={globalShortcut.enabled} onChange={(enabled) => {
-            void invoke<{ enabled: boolean; shortcut: string; error?: string | null }>("global_shortcut_set", { enabled }).then((result) => { setGlobalShortcut(result); setShortcutError(""); }).catch((error) => setShortcutError(String(error)));
-          }} />}
-          <p className="settings-description">{t("calendar.globalShortcutHint")}</p>
-          {(shortcutError || globalShortcut?.error) && <p className="date-format-error" role="alert">{shortcutError || globalShortcut?.error}</p>}
+          <GlobalShortcutSettings />
         </>
       ) : view === "countdown" ? (
         <>
           <BackRow onBack={back} />
-          <CountdownSettings />
+          <CountdownSettings initialDate={countdownDate} />
         </>
       ) : view === "modules" ? (
         <>
@@ -501,6 +505,8 @@ function TaskbarDateSettings({ onBack, t }: { onBack: () => void; t: (key: strin
 function LocationSettings({ onBack, t, onClose }: { onBack: () => void; t: (key: string) => string; onClose: () => void }) {
   const modules = useSettingsStore((state) => state.modules);
   const language = useSettingsStore((state) => state.language);
+  const weatherPreferences = useSettingsStore((state) => state.weather);
+  const setWeatherPref = useSettingsStore((state) => state.setWeatherPref);
   const [query, setQuery] = useState("");
   const [results, setResults] = useState<LocationCandidate[]>([]);
   const [searching, setSearching] = useState(false);
@@ -517,6 +523,17 @@ function LocationSettings({ onBack, t, onClose }: { onBack: () => void; t: (key:
   return (
     <>
       <BackRow onBack={onBack} />
+      <div className="settings-section">
+        <label className="section-label" htmlFor="weather-temperature-unit">{t("weather.unit")}</label>
+        <select id="weather-temperature-unit" className="settings-select" value={weatherPreferences.temperatureUnit}
+          onChange={(event) => setWeatherPref("temperatureUnit", event.target.value === "fahrenheit" ? "fahrenheit" : "celsius")}>
+          <option value="celsius">{t("weather.celsius")}</option>
+          <option value="fahrenheit">{t("weather.fahrenheit")}</option>
+        </select>
+      </div>
+      <Toggle label={t("weather.showInHeader")} checked={weatherPreferences.showInHeader} onChange={(value) => setWeatherPref("showInHeader", value)} />
+      <p className="settings-description">{t("weather.showInHeaderHint")}</p>
+      <div className="settings-divider" />
       <form className="location-search" onSubmit={async (event) => {
         event.preventDefault();
         if (!modules.weather || !modules.network || searching) return;

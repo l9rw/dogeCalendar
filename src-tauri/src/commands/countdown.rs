@@ -5,10 +5,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use tauri::{AppHandle, Emitter, Manager, State};
-use uuid::Uuid;
 
-use crate::domain::{CountdownRecord, DeliveryResult, NotificationConfig};
+use crate::domain::{CountdownRecord, DeliveryResult, MissedPolicy, NotificationConfig};
 use crate::services::countdown as service;
+use crate::services::recurrence::{next_occurrence, Repeat};
 use crate::services::store::Store;
 use crate::state::AppState;
 use service::SecretStore;
@@ -25,17 +25,27 @@ pub struct CountdownEvent {
     pub title: String,
     pub target_at: i64,
     pub language: String,
+    pub lead_seconds: i64,
+    pub repeat: Repeat,
+    pub missed_policy: MissedPolicy,
+    pub next_at: Option<i64>,
+    pub missed: bool,
     pub reminded_at: Option<i64>,
     pub delivery_results: Vec<DeliveryResult>,
 }
 
-impl From<CountdownRecord> for CountdownEvent {
-    fn from(record: CountdownRecord) -> Self {
+impl CountdownEvent {
+    fn from_record(record: CountdownRecord, now: i64) -> Self {
         Self {
+            next_at: next_occurrence(record.target_at, record.repeat, now),
             id: record.id,
             title: record.title,
             target_at: record.target_at,
             language: record.language,
+            lead_seconds: record.lead_seconds,
+            repeat: record.repeat,
+            missed_policy: record.missed_policy,
+            missed: record.missed,
             reminded_at: record.reminded_at,
             delivery_results: record.delivery_results,
         }
@@ -61,7 +71,8 @@ pub struct NotificationConfigSave {
 #[tauri::command]
 pub fn countdown_list(state: State<'_, AppState>) -> Result<Vec<CountdownEvent>, String> {
     let data = state.store.data.lock().map_err(|_| "Store unavailable")?;
-    Ok(data.countdowns.iter().cloned().map(Into::into).collect())
+    let now = now_seconds();
+    Ok(data.countdowns.iter().cloned().map(|record| CountdownEvent::from_record(record, now)).collect())
 }
 
 #[tauri::command]
@@ -72,59 +83,29 @@ pub fn countdown_save(
     title: String,
     target_at: i64,
     language: String,
+    lead_seconds: Option<i64>,
+    repeat: Option<Repeat>,
+    missed_policy: Option<MissedPolicy>,
 ) -> Result<(), String> {
     let title = title.trim().to_owned();
-    service::validate_title(&title)?;
-    if language != "zh" && language != "en" {
-        return Err("Language must be zh or en".into());
+    if service::save_event(&state.store, id, title, target_at, language,
+        lead_seconds.unwrap_or(60), repeat.unwrap_or_default(), missed_policy.unwrap_or_default(), now_seconds())? {
+        let _ = app.emit("countdowns-changed", ());
     }
-    let now = now_seconds();
-    service::validate_target(target_at, now)?;
-    let editing = id.is_some();
-    let id = id.unwrap_or_else(|| Uuid::new_v4().to_string());
-    state.store.transaction(|data| {
-        if let Some(existing) = data.countdowns.iter_mut().find(|event| event.id == id) {
-            let target_changed = existing.target_at != target_at;
-            let changed =
-                target_changed || existing.title != title || existing.language != language;
-            if !changed {
-                return Ok(());
-            }
-            existing.generation = existing.generation.wrapping_add(1);
-            existing.title = title;
-            existing.language = language;
-            existing.target_at = target_at;
-            if target_changed {
-                existing.reminded_at = None;
-                existing.delivery_results.clear();
-            } else if existing.reminded_at.is_some() {
-                for result in &mut existing.delivery_results {
-                    if result.status == "pending" {
-                        result.status = "failed:interrupted".into();
-                    }
-                }
-            }
-        } else {
-            if editing {
-                return Err("Countdown event no longer exists".into());
-            }
-            if data.countdowns.len() >= service::MAX_EVENTS {
-                return Err("At most 100 countdown events are allowed".into());
-            }
-            data.countdowns.push(CountdownRecord {
-                id,
-                title,
-                target_at,
-                language,
-                reminded_at: None,
-                delivery_results: Vec::new(),
-                generation: 0,
-            });
-        }
-        Ok(())
-    })?;
-    let _ = app.emit("countdowns-changed", ());
     Ok(())
+}
+
+#[tauri::command]
+pub fn countdown_calendar(state: State<'_, AppState>, start_date: String, end_date: String) -> Result<service::CountdownCalendar, String> {
+    let data = state.store.data.lock().map_err(|_| "Store unavailable")?;
+    service::calendar(&data.countdowns, &start_date, &end_date, now_seconds())
+}
+
+#[tauri::command]
+pub fn countdown_clear_expired(app: AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
+    let removed = service::clear_expired(&state.store, now_seconds())?;
+    if removed > 0 { let _ = app.emit("countdowns-changed", ()); }
+    Ok(removed)
 }
 
 #[tauri::command]
@@ -133,6 +114,9 @@ pub fn countdown_delete(
     state: State<'_, AppState>,
     id: String,
 ) -> Result<(), String> {
+    if !state.store.data.lock().map_err(|_| "Store unavailable")?.countdowns.iter().any(|event| event.id == id) {
+        return Ok(());
+    }
     state.store.transaction(|data| {
         data.countdowns.retain(|event| event.id != id);
         Ok(())
@@ -355,7 +339,7 @@ pub fn dispatch_claimed(app: AppHandle, worker: NotificationWorker, event: Count
     let id = event.id.clone();
     let title = event.title.clone();
     let language = event.language.clone();
-    let body = service::format_reminder_body(&language, event.target_at);
+    let body = service::format_reminder_body(&language, event.last_processed_at.unwrap_or(event.target_at));
     let network_enabled = worker.network_enabled.clone();
     let config = worker
         .store
@@ -372,9 +356,7 @@ pub fn dispatch_claimed(app: AppHandle, worker: NotificationWorker, event: Count
         let native_title = title.clone();
         let native_body = body.clone();
         let native_task = tauri::async_runtime::spawn_blocking(move || {
-            if !service::claim_is_current(&native_store, &native_event)
-                || native_event.target_at <= now_seconds()
-            {
+            if !service::claim_is_current(&native_store, &native_event) {
                 return Err("failed:interrupted".into());
             }
             show_system_notification(&app_for_native, &native_title, &native_body)
@@ -500,7 +482,7 @@ async fn send_remote(
             }
             .to_string()
         })?;
-    if !service::claim_is_current(store, event) || event.target_at <= now_seconds() {
+    if !service::claim_is_current(store, event) {
         return Err("failed:interrupted".into());
     }
     if !network_enabled.load(Ordering::Relaxed) {
@@ -551,14 +533,15 @@ pub fn start_scheduler(app: AppHandle, store: Arc<Store>) {
                 eprintln!("calendar: could not reconcile interrupted countdown delivery: {error}")
             }
         }
+        let mut scheduler = service::Scheduler::default();
         loop {
             let now = now_seconds();
-            match service::claim_due(&store, now) {
-                Ok(events) => {
-                    if !events.is_empty() {
+            match scheduler.tick(&store, now) {
+                Ok(batch) => {
+                    if batch.changed {
                         let _ = app.emit("countdowns-changed", ());
                     }
-                    for event in events {
+                    for event in batch.events {
                         let state = app.state::<AppState>();
                         let snapshot = NotificationWorker {
                             store: store.clone(),
