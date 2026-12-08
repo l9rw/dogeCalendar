@@ -1,8 +1,8 @@
 use tauri::State;
 
 use crate::domain::RuntimePreferences;
-use crate::state::AppState;
 use crate::services::store::StoreHealth;
+use crate::state::AppState;
 
 #[tauri::command]
 pub fn storage_health_get(state: State<'_, AppState>) -> StoreHealth {
@@ -11,10 +11,7 @@ pub fn storage_health_get(state: State<'_, AppState>) -> StoreHealth {
 
 #[tauri::command]
 pub fn runtime_preferences_get(state: State<'_, AppState>) -> RuntimePreferences {
-    RuntimePreferences {
-        weather_enabled: state.weather_enabled(),
-        network_enabled: state.network_enabled(),
-    }
+    state.runtime_preferences()
 }
 
 #[tauri::command]
@@ -23,7 +20,7 @@ pub fn runtime_preferences_set(
     weather_enabled: bool,
     network_enabled: bool,
 ) -> Result<RuntimePreferences, String> {
-    state.set_runtime_preferences(weather_enabled, network_enabled);
+    state.set_runtime_preferences(weather_enabled, network_enabled)?;
     Ok(RuntimePreferences {
         weather_enabled,
         network_enabled,

@@ -291,6 +291,16 @@ pub async fn send_bark(
     body: &str,
 ) -> Result<(), String> {
     let url = bark_url(server)?;
+    send_bark_to_url(client, url, key, title, body).await
+}
+
+async fn send_bark_to_url(
+    client: &Client,
+    url: Url,
+    key: &str,
+    title: &str,
+    body: &str,
+) -> Result<(), String> {
     let response = client
         .post(url)
         .json(&json!({ "device_key": key, "title": title, "body": body }))
@@ -298,9 +308,6 @@ pub async fn send_bark(
         .await
         .map_err(|error| network_error(&error))?;
     let status = response.status();
-    if status.is_success() {
-        return Ok(());
-    }
     let bytes = read_response_bounded(response).await?;
     if provider_success(status, "bark", &bytes) {
         Ok(())
@@ -563,8 +570,107 @@ pub fn format_reminder_body(language: &str, target_at: i64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    // Only the destination is injected: exercise the same POST, bounded read and
+    // acceptance path used by send_bark, without TLS fixtures or real providers.
+    async fn mock_bark(reply: Vec<u8>) -> (Result<(), String>, Vec<u8>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = Url::parse(&format!("http://{}/base/push", listener.local_addr().unwrap())).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + Duration::from_secs(5);
+            let mut socket = loop {
+                match listener.accept() {
+                    Ok((socket, _)) => break socket,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        assert!(std::time::Instant::now() < deadline, "Mock request timed out");
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(error) => panic!("Mock accept failed: {error}"),
+                }
+            };
+            socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
+            let mut request = Vec::new();
+            let mut buffer = [0; 4096];
+            loop {
+                let count = socket.read(&mut buffer).unwrap();
+                assert!(count > 0, "Incomplete mock request");
+                request.extend_from_slice(&buffer[..count]);
+                if let Some(end) = request.windows(4).position(|bytes| bytes == b"\r\n\r\n") {
+                    let headers = String::from_utf8_lossy(&request[..end]).to_ascii_lowercase();
+                    let length: usize = headers.lines().find_map(|line| line.strip_prefix("content-length:"))
+                        .unwrap().trim().parse().unwrap();
+                    if request.len() >= end + 4 + length { break; }
+                }
+                assert!(request.len() < 8192, "Unexpectedly large mock request");
+            }
+            // Oversize replies may be rejected before the peer finishes writing.
+            let _ = socket.write_all(&reply);
+            request
+        });
+        let client = Client::builder().no_proxy().redirect(Policy::none())
+            .timeout(Duration::from_secs(5)).build().unwrap();
+        let result = send_bark_to_url(&client, url, "PRIVATE_DEVICE_KEY", "Title", "Body").await;
+        (result, server.join().unwrap())
+    }
+
+    fn http_reply(status: &str, body: &[u8]) -> Vec<u8> {
+        let mut reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).into_bytes();
+        reply.extend_from_slice(body);
+        reply
+    }
+
+    #[tokio::test]
+    async fn bark_sender_requires_http_2xx_and_json_code_200() {
+        for (status, body, accepted) in [
+            ("200 OK", br#"{"code":200}"#.as_slice(), true),
+            ("201 Created", br#"{"code":200,"message":"success"}"#.as_slice(), true),
+            ("200 OK", br#"{"code":400,"message":"PRIVATE_DEVICE_KEY"}"#.as_slice(), false),
+            ("200 OK", br#"{"code":"200"}"#.as_slice(), false),
+            ("200 OK", br#"{"code":null}"#.as_slice(), false),
+            ("200 OK", b"{}".as_slice(), false),
+            ("200 OK", b"not json PRIVATE_DEVICE_KEY".as_slice(), false),
+            ("204 No Content", b"".as_slice(), false),
+            ("400 Bad Request", br#"{"code":200}"#.as_slice(), false),
+            ("302 Found", br#"{"code":200}"#.as_slice(), false),
+        ] {
+            let (result, request) = mock_bark(http_reply(status, body)).await;
+            assert_eq!(result.is_ok(), accepted, "Unexpected acceptance for {status}");
+            if let Err(error) = result {
+                assert_eq!(error, "Provider rejected the request");
+                assert!(!failure_status(&error).contains("PRIVATE_DEVICE_KEY"));
+            }
+            let end = request.windows(4).position(|bytes| bytes == b"\r\n\r\n").unwrap();
+            let headers = String::from_utf8_lossy(&request[..end]);
+            assert!(headers.starts_with("POST /base/push HTTP/1.1\r\n"));
+            assert!(!headers.contains("PRIVATE_DEVICE_KEY"));
+            assert_eq!(serde_json::from_slice::<serde_json::Value>(&request[end + 4..]).unwrap(),
+                json!({"device_key": "PRIVATE_DEVICE_KEY", "title": "Title", "body": "Body"}));
+        }
+    }
+
+    #[tokio::test]
+    async fn bark_sender_bounds_fixed_and_chunked_bodies_and_rejects_truncation() {
+        let mut boundary = br#"{"code":200}"#.to_vec();
+        boundary.resize(MAX_RESPONSE_BYTES, b' ');
+        assert!(mock_bark(http_reply("200 OK", &boundary)).await.0.is_ok());
+        boundary.push(b' ');
+        let fixed = http_reply("200 OK", &boundary);
+        let mut chunked = format!("HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n{:x}\r\n", boundary.len()).into_bytes();
+        chunked.extend_from_slice(&boundary);
+        chunked.extend_from_slice(b"\r\n0\r\n\r\n");
+        let truncated = b"HTTP/1.1 200 OK\r\nContent-Length: 100\r\nConnection: close\r\n\r\n{\"code\":200}".to_vec();
+        for reply in [fixed, chunked, truncated] {
+            let error = mock_bark(reply).await.0.unwrap_err();
+            assert_eq!(error, "Invalid provider response");
+            assert_eq!(failure_status(&error), "failed:api");
+        }
+    }
 
     #[test]
     fn schedule_validation_checks_lead_and_allows_past_recurring_seeds() {

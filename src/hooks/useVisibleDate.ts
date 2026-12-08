@@ -2,13 +2,15 @@ import { useEffect, useState } from "react";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { startVisibleClock } from "../services/visibleClock";
 
-export function useVisibleDate(interval: "second" | "day" = "day") {
+export function useVisibleClock(interval: "second" | "minute" | "day" = "day") {
   const [current, setCurrent] = useState(() => new Date());
+  const [visible, setVisible] = useState(false);
   useEffect(() => {
     const nativeWindow = "__TAURI_INTERNALS__" in window ? getCurrentWindow() : null;
     const clock = startVisibleClock({
       isVisible: () => nativeWindow ? nativeWindow.isVisible() : !document.hidden,
       update: setCurrent,
+      onVisibility: setVisible,
       schedule: (callback, delay) => window.setTimeout(callback, delay),
       cancel: (timer) => window.clearTimeout(timer),
       interval,
@@ -16,11 +18,15 @@ export function useVisibleDate(interval: "second" | "day" = "day") {
     });
     const refresh = () => { void clock.refresh(); };
     let disposed = false;
-    let unlisten: (() => void) | undefined;
+    const listeners: Promise<() => void>[] = [];
+    const disposers: (() => void)[] = [];
     if (nativeWindow) {
-      void nativeWindow.onFocusChanged(refresh).then((dispose) => {
+      listeners.push(nativeWindow.onFocusChanged(refresh));
+      listeners.push(nativeWindow.listen(nativeWindow.label === "detail" ? "detail-date-changed" : "calendar-opened", refresh));
+      if (nativeWindow.label !== "main") listeners.push(nativeWindow.listen("panel-opened", refresh));
+      for (const listener of listeners) void listener.then((dispose) => {
         if (disposed) dispose();
-        else { unlisten = dispose; refresh(); }
+        else { disposers.push(dispose); refresh(); }
       }).catch(console.error);
     }
     document.addEventListener("visibilitychange", refresh);
@@ -28,10 +34,14 @@ export function useVisibleDate(interval: "second" | "day" = "day") {
     return () => {
       disposed = true;
       clock.dispose();
-      unlisten?.();
+      for (const dispose of disposers) dispose();
       document.removeEventListener("visibilitychange", refresh);
       window.removeEventListener("focus", refresh);
     };
   }, [interval]);
-  return current;
+  return { current, visible };
+}
+
+export function useVisibleDate(interval: "second" | "minute" | "day" = "day") {
+  return useVisibleClock(interval).current;
 }

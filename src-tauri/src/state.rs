@@ -1,7 +1,6 @@
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-
-use tauri::async_runtime::JoinHandle;
 
 use crate::services::store::Store;
 
@@ -10,17 +9,30 @@ use crate::services::store::Store;
 /// result detect that it has been superseded and discard itself instead of
 /// overwriting a newer manual location or a freshly cleared cache.
 pub struct WeatherTaskSlot {
-    handle: Mutex<Option<JoinHandle<()>>>,
     generation: Arc<AtomicU64>,
     cancel: Arc<tokio::sync::Notify>,
+    // Lock order: commit -> flights/store. Never held across an await.
+    pub commit: Mutex<()>,
+    // Provider throttling must survive a failed persistence attempt in this process.
+    pub retry: Mutex<HashMap<&'static str, (u32, i64)>>,
+    pub flights: Mutex<
+        HashMap<
+            String,
+            tokio::sync::watch::Receiver<
+                Option<Result<crate::services::weather::FlightValue, String>>,
+            >,
+        >,
+    >,
 }
 
 impl WeatherTaskSlot {
     fn new() -> Self {
         WeatherTaskSlot {
-            handle: Mutex::new(None),
             generation: Arc::new(AtomicU64::new(0)),
             cancel: Arc::new(tokio::sync::Notify::new()),
+            commit: Mutex::new(()),
+            retry: Mutex::new(HashMap::new()),
+            flights: Mutex::new(HashMap::new()),
         }
     }
 
@@ -30,55 +42,23 @@ impl WeatherTaskSlot {
         self.generation.load(Ordering::Relaxed)
     }
 
-    pub fn generation_handle(&self) -> Arc<AtomicU64> {
-        self.generation.clone()
-    }
-
     pub fn cancel_notify(&self) -> Arc<tokio::sync::Notify> {
         self.cancel.clone()
     }
 
-    /// Abort any running task, bump the generation, and wake waiters so a
-    /// synchronous first-run fetch wrapped in `select!` also aborts promptly.
-    pub fn cancel(&self) {
-        if let Some(handle) = self
-            .handle
-            .lock()
-            .expect("weather task mutex poisoned")
-            .take()
-        {
-            handle.abort();
-        }
+    /// Caller holds commit, including persistence and event publication.
+    pub fn invalidate_locked(&self) {
         self.generation.fetch_add(1, Ordering::Relaxed);
         self.cancel.notify_waiters();
-    }
-
-    /// Register a new background task only when no refresh is in flight, so
-    /// repeated focus requests do not abort-and-restart a slow provider (which
-    /// would starve it). Returns false (and never calls `spawn`) when the
-    /// tracked task has not finished yet. Explicit [`cancel`] still aborts and
-    /// clears the slot, so location/cache/preference changes take precedence
-    /// over the skip.
-    pub fn replace_if_idle<F: FnOnce() -> JoinHandle<()>>(&self, spawn: F) -> bool {
-        let mut slot = self.handle.lock().expect("weather task mutex poisoned");
-        if let Some(existing) = slot.as_ref() {
-            if !existing.inner().is_finished() {
-                return false;
-            }
-        }
-        // Previous task already finished; drop its handle without aborting.
-        let _ = slot.take();
-        *slot = Some(spawn());
-        true
     }
 
     /// True when no task is currently registered (test/diagnostics helper).
     #[allow(dead_code)]
     pub fn is_idle(&self) -> bool {
-        self.handle
+        self.flights
             .lock()
             .expect("weather task mutex poisoned")
-            .is_none()
+            .is_empty()
     }
 }
 
@@ -90,7 +70,10 @@ pub struct AppState {
     // behind an Arc so spawned background tasks observe live updates.
     weather_enabled: Arc<AtomicBool>,
     network_enabled: Arc<AtomicBool>,
-    pub weather_task: WeatherTaskSlot,
+    // Serializes preference commits and flag publication. Never held across a
+    // GUI dispatch or await; failed writes leave the old flags retryable.
+    runtime_preferences: Mutex<()>,
+    pub weather_task: Arc<WeatherTaskSlot>,
     // Last global-shortcut registration error (None when registered cleanly).
     // Surfaced to the UI so a conflict is visible without disabling the app.
     pub global_shortcut_error: Mutex<Option<String>>,
@@ -101,13 +84,12 @@ impl AppState {
     pub fn new(dir: std::path::PathBuf) -> Self {
         let store = Store::open(dir);
         let (weather_enabled, network_enabled) = {
-            let mut data = store.data.lock().expect("store mutex poisoned");
-            if data.world_clocks.is_empty() {
-                data.world_clocks = crate::services::world_time::default_clocks();
-            }
+            let data = store.data.lock().expect("store mutex poisoned");
             (data.weather_enabled, data.network_enabled)
         };
-        store.persist();
+        if let Err(error) = store.persist() {
+            eprintln!("Failed to persist startup store: {error}");
+        }
         let store = Arc::new(store);
 
         let http = reqwest::Client::builder()
@@ -121,7 +103,8 @@ impl AppState {
             http,
             weather_enabled: Arc::new(AtomicBool::new(weather_enabled)),
             network_enabled: Arc::new(AtomicBool::new(network_enabled)),
-            weather_task: WeatherTaskSlot::new(),
+            runtime_preferences: Mutex::new(()),
+            weather_task: Arc::new(WeatherTaskSlot::new()),
             global_shortcut_error: Mutex::new(None),
             wake_shortcut: crate::wake_shortcut::Runtime::default(),
         }
@@ -145,35 +128,58 @@ impl AppState {
         self.network_enabled.clone()
     }
 
-    /// Update the runtime flags and persist them only when they actually
-    /// change, so periodic frontend syncs do not trigger a full disk rewrite.
-    /// Disabling weather/network also aborts any in-flight refresh. Returns
-    /// true when the values changed and were persisted.
-    pub fn set_runtime_preferences(&self, weather_enabled: bool, network_enabled: bool) -> bool {
+    /// Read a coherent preference pair without observing partial publication.
+    pub fn runtime_preferences(&self) -> crate::domain::RuntimePreferences {
+        let _guard = self
+            .runtime_preferences
+            .lock()
+            .expect("runtime preferences mutex poisoned");
+        crate::domain::RuntimePreferences {
+            weather_enabled: self.weather_enabled(),
+            network_enabled: self.network_enabled(),
+        }
+    }
+
+    /// Serialize persistence and publication, skipping unchanged preferences.
+    /// A failed write leaves flags and cancellation state unchanged for retry.
+    pub fn set_runtime_preferences(
+        &self,
+        weather_enabled: bool,
+        network_enabled: bool,
+    ) -> Result<bool, String> {
+        let _guard = self
+            .runtime_preferences
+            .lock()
+            .map_err(|error| error.to_string())?;
         let current_weather = self.weather_enabled();
         let current_network = self.network_enabled();
         if current_weather == weather_enabled && current_network == network_enabled {
-            return false;
+            return Ok(false);
         }
+        let _commit = self
+            .weather_task
+            .commit
+            .lock()
+            .map_err(|error| error.to_string())?;
+        self.store.transaction(|data| {
+            data.weather_enabled = weather_enabled;
+            data.network_enabled = network_enabled;
+            Ok(())
+        })?;
         self.weather_enabled
             .store(weather_enabled, Ordering::Relaxed);
         self.network_enabled
             .store(network_enabled, Ordering::Relaxed);
-        self.store.with(|data| {
-            data.weather_enabled = weather_enabled;
-            data.network_enabled = network_enabled;
-        });
         if !weather_enabled || !network_enabled {
-            self.weather_task.cancel();
+            self.weather_task.invalidate_locked();
         }
-        true
+        Ok(true)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
 
     fn tmp_state() -> AppState {
         let dir = std::env::temp_dir().join(format!(
@@ -200,7 +206,7 @@ mod tests {
         let state = tmp_state();
 
         // Disabling must persist and cancel any in-flight work.
-        let changed = state.set_runtime_preferences(false, false);
+        let changed = state.set_runtime_preferences(false, false).unwrap();
         assert!(changed, "disabling should report a change");
         assert!(!state.weather_enabled());
         assert!(!state.network_enabled());
@@ -211,70 +217,81 @@ mod tests {
         }
 
         // Re-enabling also persists.
-        let changed = state.set_runtime_preferences(true, true);
+        let changed = state.set_runtime_preferences(true, true).unwrap();
         assert!(changed);
         assert!(state.weather_enabled());
         assert!(state.network_enabled());
 
         // Repeatedly setting the same values must NOT report a change (no write).
-        let changed = state.set_runtime_preferences(true, true);
+        let changed = state.set_runtime_preferences(true, true).unwrap();
         assert!(!changed, "unchanged values should not trigger a write");
     }
 
-    #[tokio::test]
-    async fn cancel_aborts_inflight_and_bumps_generation() {
+    #[test]
+    fn failed_preference_save_preserves_flags_and_retries() {
         let state = tmp_state();
-        let gen0 = state.weather_task.generation();
-        assert!(state.weather_task.is_idle());
-
-        // Register a long-running task that should be aborted on cancel.
-        let spawned = state.weather_task.replace_if_idle(|| {
-            JoinHandle::Tokio(tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }))
-        });
-        assert!(spawned);
-        assert!(!state.weather_task.is_idle());
-
-        state.weather_task.cancel();
-        assert_eq!(state.weather_task.generation(), gen0 + 1);
-        assert!(state.weather_task.is_idle());
+        let dir = state.store.dir.clone();
+        // A directory at the staging path reliably fails on Windows and Unix.
+        let tmp = dir.join("calendar-data.json.tmp");
+        std::fs::create_dir(&tmp).unwrap();
+        let generation = state.weather_task.generation();
+        assert!(state.set_runtime_preferences(false, false).is_err());
+        assert!(state.weather_enabled());
+        assert!(state.network_enabled());
+        assert_eq!(state.weather_task.generation(), generation);
+        assert!(!state.store.health().last_write_ok);
+        let saved = Store::open(dir.clone());
+        assert!(saved.data.lock().unwrap().network_enabled);
+        drop(saved);
+        std::fs::remove_dir(&tmp).unwrap();
+        assert!(state.set_runtime_preferences(false, false).unwrap());
+        assert!(state.store.health().last_write_ok);
+        let reopened = AppState::new(dir.clone());
+        assert!(!reopened.weather_enabled());
+        assert!(!reopened.network_enabled());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
-    #[tokio::test]
-    async fn replace_if_idle_skips_while_inflight() {
+    #[test]
+    fn unchanged_preferences_do_not_attempt_a_write() {
         let state = tmp_state();
-        let gen_before = state.weather_task.generation();
+        let dir = state.store.dir.clone();
+        std::fs::create_dir(dir.join("calendar-data.json.tmp")).unwrap();
+        assert!(!state.set_runtime_preferences(true, true).unwrap());
+        assert!(state.store.health().last_write_ok);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
-        let counter = Arc::new(std::sync::atomic::AtomicU32::new(0));
-
-        let spawned = state.weather_task.replace_if_idle(|| {
-            JoinHandle::Tokio(tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }))
+    #[test]
+    fn concurrent_preferences_keep_flags_memory_and_disk_in_order() {
+        let state = Arc::new(tmp_state());
+        let dir = state.store.dir.clone();
+        let barrier = Arc::new(std::sync::Barrier::new(5));
+        std::thread::scope(|scope| {
+            for worker in 0..4 {
+                let state = state.clone();
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    barrier.wait();
+                    for turn in 0..12 {
+                        let enabled = (worker + turn) % 2 == 0;
+                        state.set_runtime_preferences(enabled, enabled).unwrap();
+                        let _guard = state.runtime_preferences.lock().unwrap();
+                        let data = state.store.data.lock().unwrap();
+                        assert_eq!(state.weather_enabled(), data.weather_enabled);
+                        assert_eq!(state.network_enabled(), data.network_enabled);
+                        let disk: crate::domain::StoreData = serde_json::from_str(
+                            &std::fs::read_to_string(state.store.dir.join("calendar-data.json"))
+                                .unwrap(),
+                        )
+                        .unwrap();
+                        assert_eq!(disk.weather_enabled, data.weather_enabled);
+                        assert_eq!(disk.network_enabled, data.network_enabled);
+                    }
+                });
+            }
+            barrier.wait();
         });
-        assert!(spawned);
-        assert!(!state.weather_task.is_idle());
-
-        // A second registration while the first is still running must be
-        // skipped (no abort-restart), so a slow provider is not starved.
-        let counter_clone = counter.clone();
-        let spawned_again = state.weather_task.replace_if_idle(move || {
-            counter_clone.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            JoinHandle::Tokio(tokio::spawn(async {
-                tokio::time::sleep(Duration::from_secs(60)).await;
-            }))
-        });
-        assert!(!spawned_again, "must skip while in flight");
-        assert_eq!(
-            counter.load(std::sync::atomic::Ordering::Relaxed),
-            0,
-            "must not spawn while in flight"
-        );
-        assert_eq!(state.weather_task.generation(), gen_before);
-        assert!(!state.weather_task.is_idle());
-
-        state.weather_task.cancel();
-        assert!(state.weather_task.is_idle());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

@@ -1,6 +1,6 @@
 import { Lunar, LunarYear, Solar } from "lunar-typescript";
 import type { HolidayYears } from "./calendarData.ts";
-import { addCalendarDays, CIVIL_MAX_YEAR, CIVIL_MIN_YEAR, differenceInDays, formatCivilDate, parseCivilDate } from "./dateTools.ts";
+import { CIVIL_MAX_YEAR, CIVIL_MIN_YEAR, differenceInDays, parseCivilDate } from "./dateTools.ts";
 
 /** Excludes the entered start, includes the entered end, in either direction. */
 export function calculateDateDifference(start: Date, end: Date, holidayYears: HolidayYears) {
@@ -9,15 +9,35 @@ export function calculateDateDifference(start: Date, end: Date, holidayYears: Ho
   if (!first || !last) return null;
   const days = differenceInDays(first, last);
   const totalDays = Math.abs(days);
-  const direction = Math.sign(days);
   let restdays = 0;
   const missingYears = new Set<number>();
-  for (let offset = 1; offset <= totalDays; offset++) {
-    const date = addCalendarDays(first, direction * offset)!;
-    const annual = holidayYears[date.getFullYear()];
-    if (!annual) { missingYears.add(date.getFullYear()); continue; }
-    const status = annual[formatCivilDate(date)]?.status;
-    if (status === "rest" || (status !== "workday" && (date.getDay() === 0 || date.getDay() === 6))) restdays++;
+  const ordinal = (date: Date) => Date.UTC(date.getFullYear(), date.getMonth(), date.getDate()) / 86400000;
+  // Normalize to an inclusive range, retaining the entered start exclusion
+  // when walking backwards. UTC civil ordinals avoid DST-dependent durations.
+  const low = days > 0 ? ordinal(first) + 1 : ordinal(last);
+  const high = days > 0 ? ordinal(last) : ordinal(first) - 1;
+  const lastYear = new Date(high * 86400000).getUTCFullYear();
+  for (let year = new Date(low * 86400000).getUTCFullYear(); low <= high && year <= lastYear; year++) {
+    const annual = holidayYears[year];
+    if (!annual) { missingYears.add(year); continue; }
+    const start = Math.max(low, Date.UTC(year, 0, 1) / 86400000);
+    const end = Math.min(high, Date.UTC(year + 1, 0, 1) / 86400000 - 1);
+    const count = end - start + 1;
+    restdays += Math.floor(count / 7) * 2;
+    const weekday = new Date(start * 86400000).getUTCDay();
+    for (let i = 0; i < count % 7; i++) {
+      if ((weekday + i) % 7 === 0 || (weekday + i) % 7 === 6) restdays++;
+    }
+    for (const [key, override] of Object.entries(annual)) {
+      if (!key.startsWith(`${year}-`)) continue;
+      const date = parseCivilDate(key);
+      if (!date) continue;
+      const day = ordinal(date);
+      if (day < start || day > end) continue;
+      const weekend = date.getDay() === 0 || date.getDay() === 6;
+      if (override.status === "rest" && !weekend) restdays++;
+      else if (override.status === "workday" && weekend) restdays--;
+    }
   }
   return {
     days, totalDays, weeks: Math.floor(totalDays / 7), remainderDays: totalDays % 7,

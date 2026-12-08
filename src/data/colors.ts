@@ -97,3 +97,11 @@ export function colorName(hex: string, list: ColorInfo[], inChinese: boolean): s
   const found = list.find((item) => item.hex.toUpperCase() === hex.toUpperCase());
   return found ? (inChinese ? found.name_zh : found.name_en) : hex;
 }
+
+export function accentForeground(hex: string): "#000000" | "#FFFFFF" {
+  const rgb = hex.slice(1).match(/.{2}/g)?.map((value) => parseInt(value, 16) / 255);
+  if (!rgb || rgb.length !== 3 || rgb.some((value) => !Number.isFinite(value))) return "#FFFFFF";
+  const linear = rgb.map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
+  const luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+  return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? "#000000" : "#FFFFFF";
+}

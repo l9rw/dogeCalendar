@@ -18,7 +18,7 @@ async function createClockStore() {
     export const locationApi = {}, weatherApi = {};
   `);
   const settingsUrl = moduleUrl(`
-    export const useSettingsStore = { getState: () => ({ modules: { worldClock: true } }) };
+    export const useSettingsStore = { getState: () => ({ modules: { worldClock: true } }), subscribe: () => () => {} };
     export const syncRuntimePreferences = async () => {};
   `);
   const source = await readFile(new URL("../stores/infoStore.ts", import.meta.url), "utf8");

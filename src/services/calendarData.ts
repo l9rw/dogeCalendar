@@ -44,9 +44,8 @@ export interface HolidayYearInfo {
   // Cache age for display only; online polling follows the November daily
   // schedule. Built-in data never expires; missing data has no expiry flag.
   expired?: boolean;
-  // True for built-in curated data. Built-in takes priority over remote cache
-  // and is always treated as fresh. The label is non-official curated data,
-  // never an officially-verified claim.
+  // True for built-in curated data (possibly supplemented by a following
+  // announcement's December). Curated dates always take priority and are fresh.
   builtIn?: boolean;
 }
 
@@ -62,6 +61,9 @@ interface CachedHolidayYear {
   source: string;
   version: string;
   fetchedAt: number;
+  // A following announcement can supplement December, but is not a full year.
+  partial?: boolean;
+  december?: { data: HolidayYear; source: string; version: string; fetchedAt: number };
 }
 
 interface HolidayCachePayload {
@@ -96,6 +98,9 @@ export const fetchConfig = {
 const remoteHolidayRequests = new Map<number, Promise<HolidayYear | null>>();
 const remoteControllers = new Map<number, AbortController>();
 const remoteRequestStates = new Map<number, HolidayRequestState>();
+let cacheMemory: HolidayCachePayload | null = null;
+let cacheRaw: string | null | undefined;
+const mergedBuiltInYears = new WeakMap<CachedHolidayYear, HolidayYear>();
 
 function delay(ms: number) {
   return new Promise<void>((resolve) => setTimeout(resolve, ms));
@@ -112,23 +117,30 @@ function getStorage(): Storage | undefined {
 
 function readCache(): HolidayCachePayload | null {
   const storage = getStorage();
-  if (!storage) return null;
+  if (!storage) return cacheMemory;
   try {
     const raw = storage.getItem(CACHE_KEY);
+    if (raw === cacheRaw) return cacheMemory;
+    cacheRaw = raw;
+    cacheMemory = null;
     if (!raw) return null;
     const parsed = JSON.parse(raw);
     if (!parsed || parsed.schema !== CACHE_SCHEMA || typeof parsed.years !== "object" || !parsed.years) return null;
-    return parsed as HolidayCachePayload;
+    cacheMemory = parsed as HolidayCachePayload;
+    return cacheMemory;
   } catch {
-    return null;
+    return cacheMemory;
   }
 }
 
 function writeCache(payload: HolidayCachePayload) {
+  cacheMemory = payload;
   const storage = getStorage();
   if (!storage) return;
   try {
-    storage.setItem(CACHE_KEY, JSON.stringify(payload));
+    const raw = JSON.stringify(payload);
+    storage.setItem(CACHE_KEY, raw);
+    cacheRaw = raw;
   } catch {
     // Ignore quota or unavailable storage; the in-memory result is still returned.
   }
@@ -162,6 +174,16 @@ function isValidCachedEntry(entry: unknown, year: number): entry is CachedHolida
     if (!isValidDateKey(key, year)) return false;
     if (!isValidOverride(value)) return false;
   }
+  if (cached.partial !== undefined && typeof cached.partial !== "boolean") return false;
+  if (cached.december !== undefined) {
+    const supplement = cached.december as CachedHolidayYear["december"];
+    if (!supplement || typeof supplement !== "object" || typeof supplement.source !== "string" ||
+      typeof supplement.version !== "string" || !Number.isFinite(supplement.fetchedAt) ||
+      !supplement.data || typeof supplement.data !== "object" || Array.isArray(supplement.data)) return false;
+    for (const [date, value] of Object.entries(supplement.data)) {
+      if (!isValidDateKey(date, year) || date.slice(5, 7) !== "12" || !isValidOverride(value)) return false;
+    }
+  }
   return true;
 }
 
@@ -172,10 +194,18 @@ function readCachedHolidayYear(year: number): CachedHolidayYear | null {
   return isValidCachedEntry(entry, year) ? entry : null;
 }
 
-function writeCachedHolidayYear(entry: CachedHolidayYear) {
-  const cache = readCache() ?? { schema: CACHE_SCHEMA, years: {} };
-  cache.years[entry.year] = entry;
-  writeCache(cache);
+function resolvedHolidayYear(year: number, cached = readCachedHolidayYear(year)): HolidayYear | null {
+  const builtIn = holidayOverrides[year];
+  if (!builtIn) return cached && !cached.partial ? cached.data : null;
+  if (!cached?.december) return builtIn;
+  let merged = mergedBuiltInYears.get(cached);
+  if (!merged) {
+    // Curated dates always win; only explicitly following-year December data
+    // may add dates absent from the built-in year, not arbitrary fallback days.
+    merged = { ...cached.december.data, ...builtIn };
+    mergedBuiltInYears.set(cached, merged);
+  }
+  return merged;
 }
 
 function readRequestState(year: number): HolidayRequestState | undefined {
@@ -221,13 +251,14 @@ function parseTimorPayload(year: number, payload: unknown): HolidayYear | null {
     const date = record.date;
     const name = record.name;
     const isRest = record.holiday;
-    if (typeof date !== "string" || !isValidDateKey(date, year)) return null;
+    if (typeof date !== "string" || (!isValidDateKey(date, year) &&
+      !(isValidDateKey(date, year - 1) && date.slice(5, 7) === "12"))) return null;
     if (typeof name !== "string" || name.trim().length === 0) return null;
     if (typeof isRest !== "boolean") return null;
     if (result[date]) return null; // duplicate date = conflicting arrangements
     result[date] = { name: name.trim(), status: isRest ? "rest" : "workday" };
   }
-  return Object.keys(result).length > 0 ? result : null;
+  return Object.keys(result).some((date) => isValidDateKey(date, year)) ? result : null;
 }
 
 function parseHolidayCnPayload(year: number, payload: unknown): HolidayYear | null {
@@ -246,7 +277,7 @@ function parseHolidayCnPayload(year: number, payload: unknown): HolidayYear | nu
     if (result[date]) return null;
     result[date] = { name: name.trim(), status: isOffDay ? "rest" : "workday" };
   }
-  return result;
+  return Object.keys(result).some((date) => isValidDateKey(date, year)) ? result : null;
 }
 
 async function fetchHolidaySource(
@@ -295,23 +326,37 @@ async function fetchRemoteHolidayYear(year: number, cancellation: AbortSignal): 
     const fallback = await fetchHolidaySource(year, url, parseHolidayCnPayload, cancellation);
     retryable ||= fallback.retryable;
     if (!fallback.data || cancellation.aborted) return { data: null, retryable };
-    data = Object.fromEntries(Object.entries(fallback.data).filter(([date]) => isValidDateKey(date, year)));
-    if (Object.keys(data).length === 0) return { data: null, retryable };
-    // Never probe the third year. Preserve any December adjustments cached by
-    // older versions that read the following year's announcement.
-    const cached = readCachedHolidayYear(year);
-    if (cached) {
-      for (const [date, entry] of Object.entries(cached.data)) {
-        if (date.slice(5, 7) !== "12") continue;
-        data[date] = entry;
-      }
-    }
+    data = fallback.data;
     source = FALLBACK_SOURCE;
     version = FALLBACK_VERSION;
   }
   if (!data || cancellation.aborted) return { data: null, retryable };
-  writeCachedHolidayYear({ year, data, source, version, fetchedAt: Date.now() });
-  return { data, retryable: false };
+  const fetchedAt = Date.now();
+  const currentData: HolidayYear = {};
+  const previousDecember: HolidayYear = {};
+  for (const [date, value] of Object.entries(data)) {
+    (isValidDateKey(date, year) ? currentData : previousDecember)[date] = value;
+  }
+  const cached = readCachedHolidayYear(year);
+  // Preserve December from the next announcement (including legacy caches)
+  // when refreshing the title year's otherwise complete schedule.
+  for (const [date, value] of Object.entries(cached?.data ?? {})) {
+    if (date.slice(5, 7) === "12") currentData[date] = value;
+  }
+  const cache = readCache() ?? { schema: CACHE_SCHEMA, years: {} };
+  cache.years[year] = { year, data: currentData, source, version, fetchedAt, december: cached?.december };
+  if (Object.keys(previousDecember).length) {
+    const previous = readCachedHolidayYear(year - 1);
+    const december = { data: { ...previous?.december?.data, ...previousDecember }, source, version, fetchedAt };
+    cache.years[year - 1] = {
+      year: year - 1, data: { ...previous?.data, ...previousDecember },
+      source: previous?.source ?? source, version: previous?.version ?? version,
+      fetchedAt: previous?.fetchedAt ?? fetchedAt,
+      partial: previous ? previous.partial : true, december,
+    };
+  }
+  writeCache(cache);
+  return { data: resolvedHolidayYear(year, cache.years[year]), retryable: false };
 }
 
 export function cancelHolidayRequests(): void {
@@ -324,19 +369,20 @@ export function cancelHolidayRequests(): void {
 
 export async function fetchHolidayYear(year: number, allowNetwork = true): Promise<HolidayYear | null> {
   if (!Number.isInteger(year) || year < 1900 || year > 2100) return null;
-  if (holidayOverrides[year]) return holidayOverrides[year];
   const cached = readCachedHolidayYear(year);
+  if (holidayOverrides[year]) return resolvedHolidayYear(year, cached);
+  const available = resolvedHolidayYear(year, cached);
   const now = new Date();
   // Only poll next year's arrangements from November 1 through December 31.
   // Browsing other years, including missing historical years, stays offline.
-  if (!allowNetwork || now.getMonth() < 10 || year !== now.getFullYear() + 1) return cached?.data ?? null;
+  if (!allowNetwork || now.getMonth() < 10 || year !== now.getFullYear() + 1) return available;
   const existing = remoteHolidayRequests.get(year);
   if (existing) return existing;
   const today = dateKey(now);
   const previous = readRequestState(year);
   const maxAttempts = 1 + fetchConfig.retries;
-  if (previous && (previous.day > today || (previous.day === today && (previous.done || previous.attempts >= maxAttempts)))) return cached?.data ?? null;
-  if (!previous && cached && dateKey(new Date(cached.fetchedAt)) >= today) return cached.data;
+  if (previous && (previous.day > today || (previous.day === today && (previous.done || previous.attempts >= maxAttempts)))) return available;
+  if (!previous && available && cached && dateKey(new Date(cached.fetchedAt)) >= today) return available;
   const controller = new AbortController();
   remoteControllers.set(year, controller);
   const request = (async () => {
@@ -359,10 +405,10 @@ export async function fetchHolidayYear(year: number, allowNetwork = true): Promi
       if (controller.signal.aborted) break;
       if (result.data || !result.retryable) {
         writeRequestState(year, { day: today, attempts: attempts + 1, done: true });
-        return result.data ?? cached?.data ?? null;
+        return result.data ?? available;
       }
     }
-    return cached?.data ?? null;
+    return available;
   })().finally(() => {
     if (remoteHolidayRequests.get(year) === request) remoteHolidayRequests.delete(year);
     if (remoteControllers.get(year) === controller) remoteControllers.delete(year);
@@ -372,15 +418,20 @@ export async function fetchHolidayYear(year: number, allowNetwork = true): Promi
 }
 
 export function getHolidayYearInfo(year: number): HolidayYearInfo {
+  const cached = readCachedHolidayYear(year);
   if (holidayOverrides[year]) {
+    if (cached?.december) return {
+      available: true, source: `${BUILT_IN_SOURCE} + ${cached.december.source}`,
+      version: `${BUILT_IN_VERSION} + ${cached.december.version}`, fetchedAt: cached.december.fetchedAt,
+      expired: false, builtIn: true,
+    };
     return { available: true, source: BUILT_IN_SOURCE, version: BUILT_IN_VERSION, expired: false, builtIn: true };
   }
-  const cached = readCachedHolidayYear(year);
-  if (cached) {
+  if (cached && !cached.partial) {
     return {
       available: true,
-      source: cached.source,
-      version: cached.version,
+      source: [...new Set([cached.source, cached.december?.source].filter(Boolean))].join(" + "),
+      version: [...new Set([cached.version, cached.december?.version].filter(Boolean))].join(" + "),
       fetchedAt: cached.fetchedAt,
       expired: Date.now() - cached.fetchedAt > fetchConfig.cacheTtl,
       builtIn: false,
@@ -399,11 +450,9 @@ export function getCachedHolidayYears(): HolidayYears {
   if (cache?.years) {
     for (const [key, entry] of Object.entries(cache.years)) {
       const year = Number(key);
-      // Built-in curated data takes priority: never overwrite a built-in year
-      // with a cached remote entry, since the built-in set is the trusted
-      // reference and is always treated as fresh.
-      if (Number.isInteger(year) && !result[year] && isValidCachedEntry(entry, year)) {
-        result[year] = entry.data;
+      if (Number.isInteger(year) && isValidCachedEntry(entry, year)) {
+        const data = resolvedHolidayYear(year, entry);
+        if (data) result[year] = data;
       }
     }
   }
@@ -460,7 +509,13 @@ export function getHolidayCountdown(from: Date, holidayYears: HolidayYears): {
   return null;
 }
 
+const lunarCache = new Map<string, { month: string; day: number; dayChinese: string; lunarKey: string; solarTerm: string | undefined }>();
+const LUNAR_CACHE_LIMIT = 2048;
+
 function lunarParts(date: Date) {
+  const key = dateKey(date);
+  const cached = lunarCache.get(key);
+  if (cached) return cached;
   try {
     const solar = Solar.fromYmd(date.getFullYear(), date.getMonth() + 1, date.getDate());
     const lunar = solar.getLunar();
@@ -469,7 +524,10 @@ function lunarParts(date: Date) {
     const day = lunar.getDay();
     const lunarKey = `${monthChinese}月-${day}`;
     const jieQi = lunar.getJieQi();
-    return { month: monthChinese, day, dayChinese, lunarKey, solarTerm: jieQi || undefined };
+    const parts = { month: monthChinese, day, dayChinese, lunarKey, solarTerm: jieQi || undefined };
+    if (lunarCache.size >= LUNAR_CACHE_LIMIT) lunarCache.delete(lunarCache.keys().next().value!);
+    lunarCache.set(key, parts);
+    return parts;
   } catch {
     return { month: "", day: 0, dayChinese: "", lunarKey: "", solarTerm: undefined };
   }
@@ -486,10 +544,9 @@ export function getCalendarMeta(date: Date, annualHolidayOverrides?: HolidayYear
   const monthDay = `${date.getMonth() + 1}-${date.getDate()}`;
   const { month, day, dayChinese, lunarKey, solarTerm } = lunarParts(date);
   const lunarHoliday = day ? lunarFestivals[lunarKey] : undefined;
-  const nextDay = new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1);
-  const isNewYearEve = month === "腊" && lunarParts(nextDay).lunarKey === "正月-1";
+  const isNewYearEve = month === "腊" && lunarParts(new Date(date.getFullYear(), date.getMonth(), date.getDate() + 1)).lunarKey === "正月-1";
   const holiday = fixedHolidays[monthDay] ?? lunarHoliday ?? (isNewYearEve ? "除夕" : solarTerm === "清明" ? "清明节" : undefined);
-  const annual = (annualHolidayOverrides?.[date.getFullYear()] ?? holidayOverrides[date.getFullYear()])?.[dateKey(date)];
+  const annual = (annualHolidayOverrides?.[date.getFullYear()] ?? resolvedHolidayYear(date.getFullYear()))?.[dateKey(date)];
   const isWeekend = date.getDay() === 0 || date.getDay() === 6;
   // Rest/workday status comes only from confirmed annual arrangements; festival
   // labels never imply a rest/workday status, and unknown years stay unconfirmed.

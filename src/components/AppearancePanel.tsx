@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { useSettingsStore } from "../stores/settingsStore";
 import { translator } from "../data/i18n";
 import { accentColors, lightBackgroundColors, darkBackgroundColors, colorName, colorThemes, type ColorInfo } from "../data/colors";
+import { StorageNotice } from "./StorageNotice";
 
 function ColorSection({ title, colors, selected, onSelect, inChinese }: {
   title: string;
@@ -52,6 +53,7 @@ export function AppearancePanel({ dark, onClose }: { dark: boolean; onClose: () 
         <button type="button" className="settings-close" onClick={onClose} aria-label={t("settings.close")}>{"\u00d7"}</button>
       </header>
       <div className="appearance-content">
+        <StorageNotice preferencesOnly />
         <p className="settings-description appearance-preview-hint">{t("appearance.livePreview")}</p>
         <div className="settings-section">
           <span className="section-label" id="color-theme-label">{t("appearance.colorTheme")}</span>

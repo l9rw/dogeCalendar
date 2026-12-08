@@ -92,39 +92,17 @@ impl Store {
 
     /// Persist the in-memory state. Refuses to write when the store is in an
     /// [`StoreStatus::UnsafeToWrite`] state so corrupt/unreadable user data is
-    /// never silently overwritten. Signature kept compatible with existing
-    /// callers; failures are recorded in health rather than returned.
-    pub fn persist(&self) {
-        if let Ok(data) = self.data.lock() {
-            if !self.writable_locked() {
-                return;
-            }
-            let result = write_store(&self.dir, &data);
-            self.record_write_result(result);
-        }
-    }
-
-    pub fn with<R>(&self, f: impl FnOnce(&mut StoreData) -> R) -> R {
-        let mut data = self.data.lock().expect("store mutex poisoned");
-        // Apply the closure to a clone and commit only on a successful write,
-        // so a write failure or unsafe state never leaves in-memory state
-        // ahead of disk. The closure's return value is still surfaced.
-        let mut next = data.clone();
-        let result = f(&mut next);
+    /// never silently overwritten. Failures are also recorded in health.
+    pub fn persist(&self) -> Result<(), String> {
+        let data = self.data.lock().map_err(|error| error.to_string())?;
         if !self.writable_locked() {
             self.record_refusal();
-            return result;
+            return Err("store is not safely writable; refusing to persist".into());
         }
-        match write_store(&self.dir, &next) {
-            Ok(()) => {
-                *data = next;
-                self.record_write_result(Ok(()));
-            }
-            Err(error) => {
-                self.record_write_result(Err(error));
-            }
-        }
-        result
+        let result = write_store(&self.dir, &data);
+        let message = result.as_ref().err().map(ToString::to_string);
+        self.record_write_result(result);
+        message.map_or(Ok(()), Err)
     }
 
     pub fn transaction<R>(
@@ -448,8 +426,9 @@ fn quarantine(file: &Path) -> std::io::Result<PathBuf> {
 /// temp + `fsync` + rename (atomic on Unix, replace-on-Windows), so a crash or
 /// partial write never truncates the existing backup. If the current main is
 /// corrupt it is quarantined instead of copied, and the backup is left
-/// untouched. Any failure cleans up temp files and leaves both main and backup
-/// at their pre-write state.
+/// untouched. Main-file promotion is the commit point; all fallible durability
+/// work happens before it so an error never reports an already committed write
+/// as failed. The backup may already contain the previous main on failure.
 fn write_store(dir: &Path, data: &StoreData) -> std::io::Result<()> {
     let main = dir.join(STORE_FILE);
     let backup = dir.join(BACKUP_FILE);
@@ -459,10 +438,14 @@ fn write_store(dir: &Path, data: &StoreData) -> std::io::Result<()> {
         .map_err(|err| std::io::Error::new(std::io::ErrorKind::InvalidData, err))?;
 
     // 1. Stage the new main in a temp file and fsync for durability.
-    {
+    let staged = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(json.as_bytes())?;
-        let _ = file.sync_all();
+        file.sync_all()
+    })();
+    if let Err(error) = staged {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(error);
     }
 
     // 2. Decide what to do with the current main before promoting the temp.
@@ -517,7 +500,7 @@ fn write_backup(backup: &Path, content: &str) -> std::io::Result<()> {
     let result = (|| -> std::io::Result<()> {
         let mut file = std::fs::File::create(&tmp)?;
         file.write_all(content.as_bytes())?;
-        let _ = file.sync_all();
+        file.sync_all()?;
         std::fs::rename(&tmp, backup)?;
         Ok(())
     })();
@@ -584,10 +567,10 @@ mod tests {
         assert_eq!(health.status, StoreStatus::Fresh);
         assert!(health.writable);
         assert!(health.last_write_ok);
-        assert!(store.data.lock().unwrap().world_clocks.is_empty());
+        assert!(!store.data.lock().unwrap().world_clocks.is_empty());
 
         // First successful write upgrades Fresh -> Ok.
-        store.persist();
+        store.persist().unwrap();
         assert!(main_path(&dir).is_file());
         assert_eq!(store.health().status, StoreStatus::Ok);
         cleanup(&dir);
@@ -626,10 +609,10 @@ mod tests {
         let store = Store::open(dir.clone());
         store
             .transaction(|d| {
-                d.world_clocks.push(crate::domain::WorldClockConfig {
+                d.world_clocks = vec![crate::domain::WorldClockConfig {
                     label: "NYC".into(),
                     timezone: "America/New_York".into(),
-                });
+                }];
                 d.use_24_hour = false;
                 Ok(())
             })
@@ -673,7 +656,7 @@ mod tests {
 
         // The recovery persist that AppState::new triggers must NOT clear the
         // recovery status: the UI still needs to warn the user.
-        store2.persist();
+        store2.persist().unwrap();
         assert_eq!(
             store2.health().status,
             StoreStatus::RecoveredFromBackup,
@@ -705,18 +688,18 @@ mod tests {
         assert_eq!(corrupt_count(&dir), 2);
         {
             let data = store.data.lock().unwrap();
-            assert!(data.world_clocks.is_empty());
+            assert!(!data.world_clocks.is_empty());
             assert!(data.use_24_hour);
         }
 
         // First persist writes defaults; isolated files untouched.
-        store.persist();
+        store.persist().unwrap();
         assert!(main_path(&dir).is_file());
         assert_eq!(corrupt_count(&dir), 2);
 
         // Second persist refreshes backup from the new valid main; the isolated
         // corrupt backup must NOT be overwritten by a normal save.
-        store.persist();
+        store.persist().unwrap();
         assert!(backup_path(&dir).is_file());
         assert_eq!(
             corrupt_count(&dir),
@@ -763,28 +746,32 @@ mod tests {
     }
 
     #[test]
-    fn with_does_not_commit_on_write_failure() {
-        let dir = unique_dir("withfail");
+    fn persist_reports_write_failure_and_recovers() {
+        let dir = unique_dir("persistfail");
         let store = Store::open(dir.clone());
 
         std::fs::create_dir_all(main_path(&dir)).unwrap();
-        store.with(|d| {
-            d.use_24_hour = false;
-        });
-        // Clone-and-commit-only-on-success: memory stays at default.
+        assert!(store.persist().is_err());
         assert!(store.data.lock().unwrap().use_24_hour);
         assert!(!main_path(&dir).is_file());
         assert!(!store.health().last_write_ok);
+        std::fs::remove_dir(main_path(&dir)).unwrap();
+        store.persist().unwrap();
+        assert!(store.health().last_write_ok);
+        assert!(store.health().message.is_empty());
         cleanup(&dir);
     }
 
     #[test]
-    fn with_commits_on_success() {
-        let dir = unique_dir("withok");
+    fn transaction_commits_on_success() {
+        let dir = unique_dir("txok");
         let store = Store::open(dir.clone());
-        store.with(|d| {
-            d.use_24_hour = false;
-        });
+        store
+            .transaction(|d| {
+                d.use_24_hour = false;
+                Ok(())
+            })
+            .unwrap();
         assert!(!store.data.lock().unwrap().use_24_hour);
         assert!(main_path(&dir).is_file());
         assert!(store.health().last_write_ok);
@@ -814,7 +801,7 @@ mod tests {
 
         // persist must quarantine the corrupt main and write in-memory back,
         // WITHOUT copying the garbage into the good backup.
-        store.persist();
+        store.persist().unwrap();
 
         let backup: StoreData =
             serde_json::from_str(&std::fs::read_to_string(backup_path(&dir)).unwrap()).unwrap();
@@ -831,8 +818,7 @@ mod tests {
 
     #[test]
     fn write_store_fails_on_missing_parent_dir() {
-        let dir = std::env::temp_dir().join("calendar-store-nowhere-xyz-123");
-        let _ = std::fs::remove_dir_all(&dir);
+        let dir = unique_dir("missing-parent");
         let res = write_store(&dir, &StoreData::default());
         assert!(res.is_err());
     }
@@ -855,6 +841,54 @@ mod tests {
         assert!(!h.writable);
         assert!(!h.last_write_ok);
         assert!(h.message.contains("poisoned"));
+        assert!(store.persist().is_err());
+        assert!(store
+            .transaction(|data| {
+                data.use_24_hour = false;
+                Ok(())
+            })
+            .is_err());
+        assert!(store.data.lock().unwrap().use_24_hour);
+        assert!(!main_path(&dir).exists());
+        cleanup(&dir);
+    }
+
+    #[test]
+    fn backup_staging_failure_preserves_main_memory_and_backup_then_retries() {
+        let dir = unique_dir("backup-stage-failure");
+        let store = Store::open(dir.clone());
+        store.persist().unwrap();
+        store
+            .transaction(|data| {
+                data.use_24_hour = false;
+                Ok(())
+            })
+            .unwrap();
+        let before_main = std::fs::read(main_path(&dir)).unwrap();
+        let before_backup = std::fs::read(backup_path(&dir)).unwrap();
+        let blocked = dir.join(BACKUP_TMP_FILE);
+        std::fs::create_dir(&blocked).unwrap();
+        assert!(store
+            .transaction(|data| {
+                data.use_24_hour = true;
+                Ok(())
+            })
+            .is_err());
+        assert!(!store.data.lock().unwrap().use_24_hour);
+        assert_eq!(std::fs::read(main_path(&dir)).unwrap(), before_main);
+        assert_eq!(std::fs::read(backup_path(&dir)).unwrap(), before_backup);
+        assert!(!dir.join(TMP_FILE).exists());
+        assert!(!store.health().last_write_ok);
+        std::fs::remove_dir(&blocked).unwrap();
+        store
+            .transaction(|data| {
+                data.use_24_hour = true;
+                Ok(())
+            })
+            .unwrap();
+        assert!(store.health().last_write_ok);
+        assert!(store.health().message.is_empty());
+        assert!(Store::open(dir.clone()).data.lock().unwrap().use_24_hour);
         cleanup(&dir);
     }
 
@@ -871,7 +905,7 @@ mod tests {
         assert_eq!(health.status, StoreStatus::UnsafeToWrite);
         assert!(!health.writable);
 
-        store.persist();
+        assert!(store.persist().is_err());
         assert_eq!(std::fs::read_to_string(main_path(&dir)).unwrap(), "corrupt");
 
         let res = store.transaction(|d| {
@@ -887,17 +921,20 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn with_does_not_commit_memory_when_unsafe() {
-        let dir = unique_dir("withunsafe");
+    fn transaction_does_not_commit_memory_when_unsafe() {
+        let dir = unique_dir("txunsafe");
         write_raw(&main_path(&dir), "corrupt");
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o500)).unwrap();
 
         let store = Store::open(dir.clone());
         assert_eq!(store.health().status, StoreStatus::UnsafeToWrite);
-        store.with(|d| {
-            d.use_24_hour = false;
-        });
+        assert!(store
+            .transaction(|d| {
+                d.use_24_hour = false;
+                Ok(())
+            })
+            .is_err());
         // Unsafe: in-memory must not advance ahead of disk.
         assert!(store.data.lock().unwrap().use_24_hour);
         assert_eq!(std::fs::read_to_string(main_path(&dir)).unwrap(), "corrupt");
@@ -965,7 +1002,7 @@ mod tests {
         assert!(!health.writable);
         assert!(health.message.contains("unreadable"));
 
-        store.persist();
+        assert!(store.persist().is_err());
         assert!(main_path(&dir).is_file(), "unreadable main must not be overwritten");
 
         std::fs::set_permissions(main_path(&dir), std::fs::Permissions::from_mode(0o600)).unwrap();

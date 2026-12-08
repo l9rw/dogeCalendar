@@ -1,16 +1,18 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useSettingsStore, syncRuntimePreferences } from "../stores/settingsStore";
 import { useInfoStore } from "../stores/infoStore";
 import { translator, type Language } from "../data/i18n";
-import { autostartApi, locationApi, type LocationCandidate, type UpdateStatus, type UpdateCheck } from "../services/ipc";
+import { autostartApi, locationApi, type LocationCandidate, type UpdateStatus, type UpdateCheck, type UpdateProgress } from "../services/ipc";
 import { StorageNotice } from "./StorageNotice";
 import { CountdownSettings } from "./CountdownSettings";
 import { YearSummarySettings } from "./YearSummary";
 import { GlobalShortcutSettings } from "./GlobalShortcutSettings";
 import type { HolidayYears } from "../services/calendarData";
+import { isDetailModuleAvailable, type DetailModuleId } from "../services/modulePreferences";
 
 type MenuBarStyle = "calendar" | "date" | "weekday_date";
 type View = "menu" | "calendar" | "language" | "menubar" | "taskbarDate" | "location" | "update" | "modules" | "countdown";
@@ -42,20 +44,30 @@ const DATE_TEMPLATES = [
   ["M月d日 dddd", "日期 + 星期", "9月28日 星期一"],
 ] as const;
 
+const DETAIL_MODULE_LABELS: Record<DetailModuleId, string> = {
+  lunar: "calendar.lunarDate",
+  countdown: "countdown.forDay",
+  weather: "modules.weather",
+  almanac: "modules.almanac",
+};
+
 function Toggle({
   checked,
   onChange,
   disabled,
   label,
+  children,
 }: {
   checked: boolean;
   onChange: (value: boolean) => void;
   disabled?: boolean;
   label: string;
+  children?: React.ReactNode;
 }) {
   return (
     <div className="settings-toggle-row">
       <span className="toggle-label">{label}</span>
+      {children}
       <button
         type="button"
         className="settings-toggle"
@@ -99,12 +111,16 @@ export function SettingsPanel({
   onCheckUpdates,
   onIgnoreVersion,
   onInstallUpdate,
+  onCancelUpdate,
   appVersion,
   updateStatus,
   updateRelease,
   updateError,
+  updateProgress,
+  updateCancelling,
   initialView,
   holidayYears,
+  previewDate,
   countdownDate,
   nextEvent,
 }: {
@@ -113,12 +129,16 @@ export function SettingsPanel({
   onCheckUpdates: () => void;
   onIgnoreVersion: () => void;
   onInstallUpdate: () => void;
+  onCancelUpdate: () => void;
   appVersion: string;
   updateStatus: UpdateStatus;
   updateRelease: UpdateCheck["release"];
   updateError: string;
+  updateProgress: UpdateProgress | null;
+  updateCancelling: boolean;
   initialView?: "menu" | "update" | "countdown" | "modules";
   holidayYears: HolidayYears;
+  previewDate: string;
   countdownDate?: string;
   nextEvent: string;
 }) {
@@ -128,6 +148,26 @@ export function SettingsPanel({
   const { t, inChinese } = useMemo(() => translator(store.language), [store.language]);
   const [view, setView] = useState<View>(initialView ?? "menu");
   useEffect(() => { setView(initialView ?? "menu"); }, [initialView]);
+  const [previewFailed, setPreviewFailed] = useState(false);
+  useEffect(() => {
+    if (view !== "modules" || !("__TAURI_INTERNALS__" in window)) return;
+    let active = true;
+    let pending = false;
+    const showPreview = async () => {
+      if (!active || pending) return;
+      pending = true;
+      try {
+        await invoke("open_aux_panel", { panel: "detail", date: previewDate, preview: true });
+        if (active) setPreviewFailed(false);
+      } catch (error) {
+        if (active) { console.error(error); setPreviewFailed(true); }
+      } finally { pending = false; }
+    };
+    // A hidden main window can reopen on this same page without remounting it.
+    const listener = getCurrentWindow().listen("calendar-opened", showPreview);
+    void listener.then(showPreview).catch(console.error);
+    return () => { active = false; void listener.then((stop) => stop()).catch(console.error); };
+  }, [view, previewDate]);
   const [appVer, setAppVer] = useState(appVersion);
   const [appearanceError, setAppearanceError] = useState(false);
   const [fallbackTray, setFallbackTray] = useState(true);
@@ -191,9 +231,10 @@ export function SettingsPanel({
         <button className="settings-close" onClick={onClose} aria-label={t("settings.close")}>×</button>
       </div>
 
+      <StorageNotice />
+
       {view === "menu" ? (
         <nav className="settings-nav">
-          <StorageNotice />
           <NavRow icon="appearance" label={t("settings.appearance")} value={t(`colorTheme.${store.appearance.colorTheme}`)} onClick={() => {
             setAppearanceError(false);
             void onOpenAppearance().catch((error) => { console.error(error); setAppearanceError(true); });
@@ -259,6 +300,28 @@ export function SettingsPanel({
       ) : view === "modules" ? (
         <>
           <BackRow onBack={back} />
+          <section aria-labelledby="detail-layout-title">
+            <h3 className="module-settings-title" id="detail-layout-title">{t("modules.detailLayout")}</h3>
+            <p className="settings-description">{t("modules.detailLayoutHint")}</p>
+            {previewFailed && <p className="date-format-error" role="alert">{t("modules.previewFailed")}</p>}
+            <ol className="detail-module-list">
+              {store.detailModules.map(({ id, visible }, index) => {
+                const label = t(DETAIL_MODULE_LABELS[id]);
+                const available = isDetailModuleAvailable(id, store.modules);
+                const up = t("modules.moveUp").replace("{name}", label);
+                const down = t("modules.moveDown").replace("{name}", label);
+                return <li key={id}>
+                  <Toggle label={label} checked={available && visible} disabled={!available} onChange={(value) => store.setDetailModuleVisible(id, value)}>
+                    <div className="detail-module-moves">
+                      <button type="button" className="info-button" disabled={index === 0} aria-label={up} title={up} onClick={() => store.moveDetailModule(id, -1)}>↑</button>
+                      <button type="button" className="info-button" disabled={index === store.detailModules.length - 1} aria-label={down} title={down} onClick={() => store.moveDetailModule(id, 1)}>↓</button>
+                    </div>
+                  </Toggle>
+                </li>;
+              })}
+            </ol>
+          </section>
+          <h3 className="module-settings-title">{t("modules.appModules")}</h3>
           <p className="settings-description">{t("modules.lightweight")}</p>
           <Toggle label={t("modules.weather")} checked={store.modules.weather} onChange={(value) => store.setModulePref("weather", value)} />
           <Toggle label={t("modules.worldClock")} checked={store.modules.worldClock} onChange={(value) => store.setModulePref("worldClock", value)} />
@@ -302,22 +365,31 @@ export function SettingsPanel({
       ) : view === "update" ? (
         <>
           <BackRow onBack={back} />
-          <p className="settings-description">{t("update.currentVersion")}：{appVer || "…"}</p>
+          <p className="settings-description">{t("update.currentVersion")}：{appVersion || appVer || "…"}</p>
           <Toggle label={t("update.auto")} checked={store.update.autoCheck} onChange={(value) => store.setUpdatePref("autoCheck", value)} />
-          <Toggle label={t("update.beta")} checked={store.update.includeBeta} onChange={(value) => store.setUpdatePref("includeBeta", value)} />
+          <Toggle label={t("update.beta")} checked={store.update.includeBeta} disabled={updateStatus === "installing"} onChange={(value) => store.setUpdatePref("includeBeta", value)} />
           <div className="settings-divider" />
           <div className="update-message" role="status">
             {updateStatus === "checking" && t("update.checking")}
             {updateStatus === "current" && t("update.current")}
             {updateStatus === "unreleased" && t("update.unreleased")}
             {updateStatus === "available" && updateRelease && (<><strong>{t("update.available")} v{updateRelease.version}</strong><span>{t("update.available.desc")}</span></>)}
-            {updateStatus === "installing" && t("update.installing")}
+            {updateStatus === "installing" && <>
+              {t(updateProgress?.phase === "installing" ? "update.applying" : updateCancelling ? "update.cancelling" : "update.installing")}
+              {updateProgress?.phase === "downloading" && <>
+                <progress className="update-progress" aria-label={t("update.downloadProgress")} max={updateProgress.total ?? undefined} value={updateProgress.total ? Math.min(updateProgress.downloaded, updateProgress.total) : undefined} />
+                <span>{(updateProgress.downloaded / 1_048_576).toFixed(1)} MB{updateProgress.total ? ` / ${(updateProgress.total / 1_048_576).toFixed(1)} MB` : ""}</span>
+              </>}
+              {updateError && <span role="alert">{updateError}</span>}
+            </>}
             {updateStatus === "error" && <>{t("update.failed")}：{updateError}</>}
             {updateStatus === "idle" && t("update.idle")}
           </div>
           <div className="info-actions" style={{ marginTop: 18 }}>
             {updateStatus === "installing" ? (
-              <button className="info-button primary" disabled>{t("update.installing")}</button>
+              updateProgress?.phase === "installing"
+                ? <button className="info-button primary" disabled>{t("update.applying")}</button>
+                : <button className="info-button" disabled={updateCancelling} onClick={onCancelUpdate}>{t(updateCancelling ? "update.cancelling" : "update.cancel")}</button>
             ) : updateStatus === "available" && updateRelease ? (
               <>
                 <button className="info-button primary" disabled={!store.modules.network} onClick={onInstallUpdate}>{t("update.goUpdate")}</button>
@@ -343,6 +415,8 @@ function BackRow({ onBack }: { onBack: () => void }) {
 function MenuBarSettings({ onBack, t }: { onBack: () => void; t: (key: string) => string }) {
   const isMac = document.documentElement.dataset.platform === "macos";
   const [style, setStyle] = useState<MenuBarStyle>("calendar");
+  const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false);
   useEffect(() => {
     if (!isMac) return;
     void invoke<MenuBarStyle>("menu_bar_style_get").then(setStyle).catch(console.error);
@@ -353,12 +427,15 @@ function MenuBarSettings({ onBack, t }: { onBack: () => void; t: (key: string) =
     { value: "weekday_date", label: t("menubarStyle.weekdayDate"), desc: t("menubarStyle.weekdayDate.desc") },
   ];
   const change = async (next: MenuBarStyle) => {
+    if (saving) return;
+    setSaving(true);
+    setError("");
     try {
       await invoke("menu_bar_style_set", { style: next });
       setStyle(next);
     } catch (error) {
-      console.error("无法更新菜单栏图标", error);
-    }
+      setError(String(error));
+    } finally { setSaving(false); }
   };
   return (
     <>
@@ -369,6 +446,7 @@ function MenuBarSettings({ onBack, t }: { onBack: () => void; t: (key: string) =
             key={option.value}
             className={`theme-option ${style === option.value ? "active" : ""}`}
             aria-pressed={style === option.value}
+            disabled={saving}
             onClick={() => void change(option.value)}
           >
             <span className="theme-label">{option.label}</span>
@@ -531,6 +609,7 @@ function LocationSettings({ onBack, t, onClose }: { onBack: () => void; t: (key:
           <option value="fahrenheit">{t("weather.fahrenheit")}</option>
         </select>
       </div>
+      {error && <p className="date-format-error" role="alert">{error}</p>}
       <Toggle label={t("weather.showInHeader")} checked={weatherPreferences.showInHeader} onChange={(value) => setWeatherPref("showInHeader", value)} />
       <p className="settings-description">{t("weather.showInHeaderHint")}</p>
       <div className="settings-divider" />

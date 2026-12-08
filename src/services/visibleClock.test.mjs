@@ -100,6 +100,21 @@ test("visibility query errors are handled without unhandled rejection", async ()
   f.clock.dispose();
 });
 
+test("minute clock aligns all displays to the minute rather than the opening time", async () => {
+  const f = fixture(() => true, "minute");
+  f.setTime(new Date(2026, 9, 4, 12, 0, 50).getTime());
+  await f.clock.refresh();
+  const [id, timer] = [...f.timers][0];
+  assert.equal(timer.delay, 10000);
+  f.setTime(new Date(2026, 9, 4, 12, 1, 0).getTime());
+  f.timers.delete(id);
+  timer.callback();
+  await settle();
+  assert.equal(f.dates.at(-1).getMinutes(), 1);
+  assert.equal([...f.timers.values()][0].delay, 60000);
+  f.clock.dispose();
+});
+
 test("daily clock schedules local midnight and catches up when a native panel reopens", async () => {
   let visible = true;
   const f = fixture(async () => visible, "day");

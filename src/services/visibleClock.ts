@@ -3,7 +3,8 @@ export function startVisibleClock(options: {
   update: (date: Date) => void;
   schedule: (callback: () => void, delay: number) => number;
   cancel: (timer: number) => void;
-  interval?: "second" | "day";
+  interval?: "second" | "minute" | "day";
+  onVisibility?: (visible: boolean) => void;
   now?: () => Date;
   onError: (error: unknown) => void;
 }) {
@@ -19,12 +20,14 @@ export function startVisibleClock(options: {
     try {
       const visible = await options.isVisible();
       // Focus and visibility events can overlap asynchronous native queries.
-      if (disposed || started !== revision || !visible) return;
+      if (disposed || started !== revision) return;
+      options.onVisibility?.(visible);
+      if (!visible) return;
       options.update(now());
       const current = now();
       const delay = options.interval === "day"
         ? new Date(current.getFullYear(), current.getMonth(), current.getDate() + 1).getTime() - current.getTime() + 50
-        : 1000 - current.getTime() % 1000;
+        : options.interval === "minute" ? 60000 - current.getTime() % 60000 : 1000 - current.getTime() % 1000;
       timer = options.schedule(() => { void refresh(); }, delay);
     } catch (error) {
       if (!disposed && started === revision) options.onError(error);

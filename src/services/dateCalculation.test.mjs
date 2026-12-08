@@ -4,7 +4,7 @@ import { spawnSync } from "node:child_process";
 import { holidayOverrides } from "../data/holidayOverrides.ts";
 import { getCachedHolidayYears } from "./calendarData.ts";
 import { calculateDateDifference, getLunarMonths, lunarToSolar, solarToLunar } from "./dateCalculation.ts";
-import { formatCivilDate, parseCivilDate } from "./dateTools.ts";
+import { addCalendarDays, differenceInDays, formatCivilDate, parseCivilDate } from "./dateTools.ts";
 
 const date = (value) => {
   const result = parseCivilDate(value);
@@ -166,6 +166,11 @@ test("local civil arithmetic and lunar conversion stay safe across timezones and
       const start = parseCivilDate(a), end = parseCivilDate(b);
       assert.equal(calculateDateDifference(start,end,{2026:{}}).days,2);
       assert.equal(calculateDateDifference(end,start,{2026:{}}).days,-2);
+      for (const [a,b] of [[start,end],[end,start]]) {
+        const count=calculateDateDifference(a,b,{2026:{}});
+        assert.equal(count.workdays,a===start?1:0);
+        assert.equal(count.restdays,a===start?1:2);
+      }
       const lunar = solarToLunar(start), result = lunarToSolar(lunar.year,lunar.month,lunar.day);
       assert.equal(formatCivilDate(result),a);
       assert.equal(result.getHours(),12);
@@ -177,4 +182,69 @@ test("local civil arithmetic and lunar conversion stay safe across timezones and
     });
     assert.equal(run.status, 0, `${TZ}: ${run.stderr}`);
   }
+});
+
+function enumeratedDifference(first, last, years) {
+  const days = differenceInDays(first, last);
+  let restdays = 0;
+  const missing = new Set();
+  for (let offset = 1; offset <= Math.abs(days); offset++) {
+    const date = addCalendarDays(first, Math.sign(days) * offset);
+    const annual = years[date.getFullYear()];
+    if (!annual) { missing.add(date.getFullYear()); continue; }
+    const status = annual[formatCivilDate(date)]?.status;
+    if (status === "rest" || (status !== "workday" && [0, 6].includes(date.getDay()))) restdays++;
+  }
+  return { days, totalDays: Math.abs(days), weeks: Math.floor(Math.abs(days) / 7), remainderDays: Math.abs(days) % 7,
+    workdays: missing.size ? null : Math.abs(days) - restdays, restdays: missing.size ? null : restdays,
+    missingYears: [...missing].sort((a, b) => a - b) };
+}
+
+test("whole-week algorithm matches day enumeration for all weekdays, remainders and directions", () => {
+  const years = { ...holidayOverrides, 1900: {}, 2099: {}, 2100: {} };
+  const bases = ["1900-01-01", "2014-05-28", "2018-12-24", "2024-02-25", "2026-03-03", "2099-12-24"];
+  for (const base of bases) {
+    for (let weekday = 0; weekday < 7; weekday++) {
+      const first = addCalendarDays(date(base), weekday);
+      for (const length of [0, 1, 2, 3, 4, 5, 6, 7, 8, 13, 14, 28, 365, 400]) {
+        const last = addCalendarDays(first, length);
+        if (!last) continue;
+        for (const [a, b] of [[first, last], [last, first]]) {
+          assert.deepEqual(calculateDateDifference(a, b, years), enumeratedDifference(a, b, years), `${base} ${weekday} ${length}`);
+        }
+      }
+    }
+  }
+});
+
+test("full 201-year calculation counts weekends without day-by-day Date allocation", (context) => {
+  const NativeDate = Date;
+  let allocations = 0;
+  class CountedDate extends NativeDate {
+    constructor(...args) { super(...args); allocations++; }
+  }
+  context.mock.property(globalThis, "Date", CountedDate);
+  const years = Object.fromEntries(Array.from({ length: 201 }, (_, i) => [1900 + i, {}]));
+  const result = calculateDateDifference(new Date(1900, 0, 1, 12), new Date(2100, 11, 31, 12), years);
+  assert.equal(result.totalDays, 73413);
+  const first = Date.UTC(1900, 0, 2), end = Date.UTC(2100, 11, 31);
+  let weekends = 0;
+  for (let t = first; t <= end; t += 86400000) if ([0, 6].includes(new NativeDate(t).getUTCDay())) weekends++;
+  assert.equal(result.restdays, weekends);
+  assert.equal(result.workdays, result.totalDays - weekends);
+  assert.ok(allocations < 500, `allocated ${allocations} Dates`);
+});
+
+test("corrected historic cross-year makeup days affect working-day totals", () => {
+  assert.equal(difference("2018-12-28", "2018-12-29").workdays, 1);
+  assert.equal(difference("2018-12-29", "2019-01-01").restdays, 3);
+  assert.equal(difference("2011-12-30", "2011-12-31").workdays, 1);
+  assert.equal(difference("2007-12-28", "2008-01-01").workdays, 1);
+});
+
+test("overrides remain live between calls rather than being hidden in a stale prefix cache", () => {
+  const years = { 2026: { "2026-03-09": { name: "test", status: "rest" } } };
+  assert.equal(difference("2026-03-08", "2026-03-09", years).restdays, 1);
+  years[2026]["2026-03-09"].status = "workday";
+  assert.equal(difference("2026-03-08", "2026-03-09", years).restdays, 0);
 });

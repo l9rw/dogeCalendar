@@ -17,6 +17,8 @@ Implemented:
 - Gregorian/lunar date lookup and a date calculator that accounts for Chinese holiday and make-up workday arrangements when data is available
 - Searchable world clocks with 12/24-hour display and saved city choices
 - Open-Meteo weather with date-matched forecasts, Celsius/Fahrenheit display and an optional temperature in the calendar header
+- Customizable date-detail modules, with visibility controls, ordering and a live side-by-side preview
+- Signed in-app updates with download progress and cancellation before installation
 - System, light, and dark themes; settings panel and macOS menu bar icon styles
 - Hide the panel on close instead of quitting the app
 - Transparent, frameless window with skip-taskbar configuration
@@ -191,7 +193,8 @@ dogeCalendar/
 
 ## Current interactions
 
-- A dot marks a date with personal countdowns. Click the date to see its events or add one for that day. In Calendar settings, show the next event beside the holiday countdown or use `{nextEvent}` in the footer template.
+- A dot marks a date with personal countdowns. Enable the countdown module in Settings > Modules to see its events or add one from date details. In Calendar settings, show the next event beside the holiday countdown or use `{nextEvent}` in the footer template.
+- Use the layout button in date details, or Settings > Modules, to show, hide and reorder lunar dates, countdowns, weather and the almanac with a live preview. Weather and the almanac also require their app modules to be enabled.
 - Press `Ctrl+J` (`Cmd+J` on macOS) to jump to a Gregorian or lunar date, add or subtract days, or compare dates. The difference excludes the start and includes the end; work/rest totals are left unknown if an annual schedule is missing.
 - The global wake shortcut defaults to `Ctrl+Shift+D` on Windows and `Cmd+Shift+D` on macOS. Record or enter a replacement in Calendar settings; a conflict leaves the old binding intact.
 - Use the arrows or month/year selectors to navigate; the Today button returns to the current date.

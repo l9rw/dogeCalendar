@@ -150,6 +150,55 @@ test("settings synchronize across windows without redundant notifications", asyn
     assert.equal(useSettingsStore.getState().calendar.showNextCountdown, true);
   });
 
+  await t.test("detail modules persist moves and visibility without changing global settings", () => {
+    const before = useSettingsStore.getState();
+    const { moveDetailModule, setDetailModuleVisible } = before;
+    const ids = () => saved().detailModules.map(({ id }) => id);
+    assert.equal(before.detailModules.find(({ id }) => id === "countdown").visible, false);
+    moveDetailModule("lunar", -1);
+    moveDetailModule("almanac", 1);
+    setDetailModuleVisible("countdown", false);
+    assert.equal(useSettingsStore.getState(), before);
+
+    moveDetailModule("countdown", -1);
+    setDetailModuleVisible("countdown", true);
+    setDetailModuleVisible("weather", false);
+    assert.deepEqual(ids(), ["countdown", "lunar", "weather", "almanac"]);
+    assert.deepEqual(saved().detailModules.map(({ visible }) => visible), [true, true, false, true]);
+    setDetailModuleVisible("countdown", false);
+    moveDetailModule("countdown", 1);
+    setDetailModuleVisible("countdown", true);
+    assert.deepEqual(ids(), ["lunar", "countdown", "weather", "almanac"]);
+    assert.deepEqual(saved().detailModules, useSettingsStore.getState().detailModules);
+    for (const key of ["calendar", "weather", "modules"]) assert.equal(useSettingsStore.getState()[key], before[key]);
+  });
+
+  await t.test("detail layout syncs in open and reopened windows and defaults safely on upgrade", () => {
+    const before = useSettingsStore.getState();
+    const count = notifications;
+    const reversed = [...before.detailModules].reverse().map((item) => ({ ...item, visible: false }));
+    save({ ...saved(), detailModules: reversed });
+    storageEvent("calendar-settings");
+    const after = useSettingsStore.getState();
+    assert.deepEqual(after.detailModules, reversed);
+    assert.equal(after.calendar, before.calendar);
+    assert.equal(after.modules, before.modules);
+    window.dispatchEvent(new Event("focus"));
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(useSettingsStore.getState(), after);
+    assert.equal(notifications, count + 1);
+
+    const { detailModules, ...legacy } = saved();
+    save(legacy);
+    document.hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(useSettingsStore.getState(), after);
+    document.hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.deepEqual(useSettingsStore.getState().detailModules.filter(({ visible }) => visible).map(({ id }) => id), ["lunar", "weather", "almanac"]);
+    assert.equal(useSettingsStore.getState().modules, before.modules);
+  });
+
   await t.test("custom year summary persists and synchronizes across windows", () => {
     const store = useSettingsStore.getState();
     assert.equal(store.calendar.customYearSummary, false);
@@ -367,5 +416,78 @@ test("settings synchronize across windows without redundant notifications", asyn
         assert.notEqual(t(key), key);
       }
     }
+  });
+
+  await t.test("failed writes keep preferences unchanged and retry the edit against latest storage", () => {
+    const before = useSettingsStore.getState();
+    const oldSetItem = localStorage.setItem;
+    localStorage.setItem = () => { throw new Error("quota exceeded"); };
+    try {
+      useSettingsStore.getState().setTheme(before.theme === "light" ? "dark" : "light");
+      const failed = useSettingsStore.getState();
+      assert.equal(failed.theme, before.theme);
+      assert.match(failed.persistenceError, /quota exceeded/);
+      window.dispatchEvent(new Event("focus"));
+      assert.equal(useSettingsStore.getState().theme, before.theme);
+      assert.match(useSettingsStore.getState().persistenceError, /quota exceeded/);
+    } finally { localStorage.setItem = oldSetItem; }
+    save({ ...saved(), language: "zh_CN" });
+    useSettingsStore.getState().retryPersistence();
+    assert.equal(useSettingsStore.getState().theme, before.theme === "light" ? "dark" : "light");
+    assert.equal(saved().language, "zh_CN");
+    assert.equal(useSettingsStore.getState().persistenceError, null);
+  });
+
+  await t.test("unavailable or malformed storage is not replaced by defaults on focus or save", () => {
+    const before = useSettingsStore.getState();
+    const oldGetItem = localStorage.getItem;
+    localStorage.getItem = () => { throw new Error("storage denied"); };
+    try {
+      window.dispatchEvent(new Event("focus"));
+      useSettingsStore.getState().setLanguage("en_US");
+      assert.equal(useSettingsStore.getState().theme, before.theme);
+      assert.equal(useSettingsStore.getState().language, before.language);
+      assert.match(useSettingsStore.getState().persistenceError, /storage denied/);
+    } finally { localStorage.getItem = oldGetItem; }
+    const previous = storage.get("calendar-settings");
+    storage.set("calendar-settings", "{broken");
+    useSettingsStore.getState().setTheme("system");
+    assert.equal(storage.get("calendar-settings"), "{broken");
+    assert.equal(useSettingsStore.getState().theme, before.theme);
+    storage.set("calendar-settings", previous);
+    useSettingsStore.getState().retryPersistence();
+    assert.equal(useSettingsStore.getState().theme, "system");
+    assert.equal(useSettingsStore.getState().persistenceError, null);
+  });
+
+  await t.test("independent stores preserve other window edits before storage events arrive", async () => {
+    const { useSettingsStore: second } = await import(`data:text/javascript;base64,${Buffer.from(`${compiled}\n// independent webview`).toString("base64")}`);
+    useSettingsStore.getState().setLanguage("en_US");
+    second.getState().setCalendarPref("showWeekNumbers", true);
+    assert.equal(saved().language, "en_US");
+    assert.equal(saved().calendar.showWeekNumbers, true);
+    useSettingsStore.getState().setCalendarPref("showLunar", false);
+    assert.equal(saved().calendar.showWeekNumbers, true);
+    assert.equal(saved().calendar.showLunar, false);
+    storageEvent("calendar-settings");
+    assert.equal(second.getState().calendar.showLunar, false);
+    assert.equal(second.getState().language, "en_US");
+  });
+
+  await t.test("invalid top-level JSON never resets live settings or overwrites saved bytes", () => {
+    const original = storage.get("calendar-settings");
+    const before = useSettingsStore.getState();
+    for (const raw of ["", "[]", "42", '"broken"', "null", "true"]) {
+      storage.set("calendar-settings", raw);
+      window.dispatchEvent(new Event("focus"));
+      useSettingsStore.getState().setTheme(before.theme === "dark" ? "light" : "dark");
+      assert.equal(useSettingsStore.getState().theme, before.theme);
+      assert.equal(useSettingsStore.getState().modules, before.modules);
+      assert.ok(useSettingsStore.getState().persistenceError);
+      assert.equal(storage.get("calendar-settings"), raw);
+    }
+    storage.set("calendar-settings", original);
+    useSettingsStore.getState().retryPersistence();
+    assert.equal(useSettingsStore.getState().persistenceError, null);
   });
 });

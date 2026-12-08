@@ -6,11 +6,12 @@ import {
   DEFAULT_DARK_BACKGROUND,
   DEFAULT_LIGHT_BACKGROUND,
   colorThemes,
+  accentForeground,
   type ColorThemeId,
 } from "../data/colors";
 import type { Language } from "../data/i18n";
 import { resolveLanguage } from "../data/i18n";
-import { DEFAULT_MODULES, loadModulePreferences, type ModulePrefs } from "../services/modulePreferences";
+import { DEFAULT_MODULES, loadDetailModules, loadModulePreferences, type DetailModule, type DetailModuleId, type ModulePrefs } from "../services/modulePreferences";
 import { loadWeatherPreferences, type WeatherPreferences } from "../services/weatherPresentation";
 export type { ModulePrefs } from "../services/modulePreferences";
 
@@ -50,9 +51,13 @@ export type SettingsState = {
   calendar: CalendarPrefs;
   update: UpdatePrefs;
   modules: ModulePrefs;
+  detailModules: DetailModule[];
   weather: WeatherPreferences;
   launchAtLogin: boolean;
   ready: boolean;
+  persistenceError: string | null;
+  runtimeError: string | null;
+  retryPersistence: () => void;
 
   setTheme: (theme: Theme) => void;
   setColorTheme: (theme: ColorThemeId) => void;
@@ -63,6 +68,8 @@ export type SettingsState = {
   setCalendarPref: <K extends keyof CalendarPrefs>(key: K, value: CalendarPrefs[K]) => void;
   setUpdatePref: <K extends keyof UpdatePrefs>(key: K, value: UpdatePrefs[K]) => void;
   setModulePref: <K extends keyof ModulePrefs>(key: K, value: ModulePrefs[K]) => void;
+  setDetailModuleVisible: (id: DetailModuleId, visible: boolean) => void;
+  moveDetailModule: (id: DetailModuleId, offset: -1 | 1) => void;
   setWeatherPref: <K extends keyof WeatherPreferences>(key: K, value: WeatherPreferences[K]) => void;
   setLaunchAtLogin: (enabled: boolean) => void;
   hydrateLaunchAtLogin: (enabled: boolean) => void;
@@ -77,6 +84,7 @@ type Persisted = {
   calendar: CalendarPrefs;
   update: UpdatePrefs;
   modules: ModulePrefs;
+  detailModules: DetailModule[];
   weather: WeatherPreferences;
 };
 
@@ -104,18 +112,20 @@ const defaults: Persisted = {
   },
   update: { autoCheck: true, includeBeta: false },
   modules: DEFAULT_MODULES,
+  detailModules: loadDetailModules(undefined),
   weather: loadWeatherPreferences(undefined),
 };
 
 function load(): Persisted {
-  try {
     const raw = localStorage.getItem(STORAGE_KEY);
-    if (!raw) {
+    if (raw === null) {
       // One-time migration of the legacy standalone theme preference.
       const legacyTheme = localStorage.getItem("calendar-theme") as Theme | null;
       return legacyTheme ? { ...defaults, theme: legacyTheme, modules: loadModulePreferences(undefined) } : defaults;
     }
-    const parsed = JSON.parse(raw) as Partial<Persisted>;
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid preferences data; original storage was preserved");
+    const parsed = value as Partial<Persisted>;
     const savedOpacity = parsed.appearance?.glassOpacity;
     const { id: colorTheme, ...palette } = colorThemes.find((theme) => theme.id === parsed.appearance?.colorTheme) ?? colorThemes[0];
     return {
@@ -138,14 +148,12 @@ function load(): Persisted {
       },
       update: { ...defaults.update, ...Object.fromEntries(Object.entries(parsed.update ?? {}).filter(([key, value]) => key in defaults.update && typeof value === "boolean")) },
       modules: loadModulePreferences(parsed.modules),
+      detailModules: loadDetailModules(parsed.detailModules),
       weather: loadWeatherPreferences(parsed.weather),
     };
-  } catch {
-    return defaults;
-  }
 }
 
-function persist(state: SettingsState) {
+function persist(state: Persisted) {
   const data: Persisted = {
     theme: state.theme,
     appearance: state.appearance,
@@ -153,17 +161,47 @@ function persist(state: SettingsState) {
     calendar: state.calendar,
     update: state.update,
     modules: state.modules,
+    detailModules: state.detailModules,
     weather: state.weather,
   };
-  try {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
-  } catch {
-    // ignore quota errors
-  }
+  localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
+}
+
+function mergeSaved(current: SettingsState, saved: Persisted): SettingsState {
+  const appearance = shallow(current.appearance, saved.appearance) ? current.appearance : saved.appearance;
+  const calendar = shallow(current.calendar, saved.calendar) ? current.calendar : saved.calendar;
+  const update = shallow(current.update, saved.update) ? current.update : saved.update;
+  const modules = shallow(current.modules, saved.modules) ? current.modules : saved.modules;
+  const detailModules = current.detailModules.length === saved.detailModules.length
+    && current.detailModules.every((item, i) => shallow(item, saved.detailModules[i])) ? current.detailModules : saved.detailModules;
+  const weather = shallow(current.weather, saved.weather) ? current.weather : saved.weather;
+  if (current.theme === saved.theme && current.language === saved.language
+    && appearance === current.appearance && calendar === current.calendar && update === current.update
+    && modules === current.modules && detailModules === current.detailModules && weather === current.weather) return current;
+  return { ...current, ...saved, appearance, calendar, update, modules, detailModules, weather };
 }
 
 export const useSettingsStore = create<SettingsState>((set, get) => {
-  const initial = load();
+  let initial = defaults;
+  let persistenceError: string | null = null;
+  try { initial = load(); } catch (error) { persistenceError = String(error); }
+  let retry: ((saved: Persisted) => Persisted) | undefined;
+  const commit = (change: (saved: Persisted) => Persisted) => {
+    try {
+      // Merge a field edit into the latest saved state, not a stale WebView snapshot.
+      const next = change(load());
+      persist(next);
+      retry = undefined;
+      set((current) => {
+        const merged = mergeSaved(current, next);
+        return merged.persistenceError === null ? merged : { ...merged, persistenceError: null };
+      });
+    } catch (error) {
+      retry = change;
+      // Do not publish unpersisted preferences or broadcast them to the native layer.
+      set({ persistenceError: String(error) });
+    }
+  };
   return {
     theme: initial.theme,
     appearance: initial.appearance,
@@ -171,59 +209,71 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
     calendar: initial.calendar,
     update: initial.update,
     modules: initial.modules,
+    detailModules: initial.detailModules,
     weather: initial.weather,
     launchAtLogin: false,
     ready: false,
+    persistenceError,
+    runtimeError: null,
+    retryPersistence: () => {
+      if (retry) commit(retry);
+      else {
+        try { load(); set({ persistenceError: null }); syncSettings(); }
+        catch (error) { set({ persistenceError: String(error) }); }
+      }
+    },
 
     setTheme: (theme) => {
-      set({ theme });
-      persist(get());
+      commit((saved) => ({ ...saved, theme }));
     },
     setColorTheme: (theme) => {
       const palette = colorThemes.find((candidate) => candidate.id === theme);
       if (!palette) return;
       const { id, ...colors } = palette;
-      set({ appearance: { ...get().appearance, ...colors, colorTheme: id } });
-      persist(get());
+      commit((saved) => ({ ...saved, appearance: { ...saved.appearance, ...colors, colorTheme: id } }));
     },
     setAccent: (hex, dark) => {
-      const appearance = { ...get().appearance };
-      if (dark) appearance.darkAccent = hex;
-      else appearance.lightAccent = hex;
-      set({ appearance });
-      persist(get());
+      commit((saved) => ({ ...saved, appearance: { ...saved.appearance, [dark ? "darkAccent" : "lightAccent"]: hex } }));
     },
     setBackground: (hex, dark) => {
-      const appearance = { ...get().appearance };
-      if (dark) appearance.darkBackground = hex;
-      else appearance.lightBackground = hex;
-      set({ appearance });
-      persist(get());
+      commit((saved) => ({ ...saved, appearance: { ...saved.appearance, [dark ? "darkBackground" : "lightBackground"]: hex } }));
     },
     setGlassOpacity: (opacity) => {
       if (!Number.isFinite(opacity)) return;
-      set({ appearance: { ...get().appearance, glassOpacity: Math.max(0, Math.min(100, opacity)) } });
-      persist(get());
+      commit((saved) => ({ ...saved, appearance: { ...saved.appearance, glassOpacity: Math.max(0, Math.min(100, opacity)) } }));
     },
     setLanguage: (language) => {
-      set({ language });
-      persist(get());
+      commit((saved) => ({ ...saved, language }));
     },
     setCalendarPref: (key, value) => {
-      set({ calendar: { ...get().calendar, [key]: value } });
-      persist(get());
+      commit((saved) => ({ ...saved, calendar: { ...saved.calendar, [key]: value } }));
     },
     setUpdatePref: (key, value) => {
-      set({ update: { ...get().update, [key]: value } });
-      persist(get());
+      commit((saved) => ({ ...saved, update: { ...saved.update, [key]: value } }));
     },
     setModulePref: (key, value) => {
-      set({ modules: { ...get().modules, [key]: value } });
-      persist(get());
+      commit((saved) => ({ ...saved, modules: { ...saved.modules, [key]: value } }));
+    },
+    setDetailModuleVisible: (id, visible) => {
+      const layout = get().detailModules;
+      if (!layout.some((item) => item.id === id && item.visible !== visible)) return;
+      commit((saved) => ({ ...saved, detailModules: saved.detailModules.map((item) => item.id === id ? { id, visible } : item) }));
+    },
+    moveDetailModule: (id, offset) => {
+      const layout = get().detailModules;
+      const from = layout.findIndex((item) => item.id === id);
+      const to = from + offset;
+      if (from < 0 || to < 0 || to >= layout.length) return;
+      commit((saved) => {
+        const next = [...saved.detailModules];
+        const from = next.findIndex((item) => item.id === id);
+        const to = from + offset;
+        if (from >= 0 && to >= 0 && to < next.length) [next[from], next[to]] = [next[to], next[from]];
+        return { ...saved, detailModules: next };
+      });
     },
     setWeatherPref: (key, value) => {
-      set({ weather: loadWeatherPreferences({ ...get().weather, [key]: value }) });
-      persist(get());
+      commit((saved) => ({ ...saved, weather: loadWeatherPreferences({ ...saved.weather, [key]: value }) }));
     },
     setLaunchAtLogin: (enabled) => {
       set({ launchAtLogin: enabled });
@@ -236,20 +286,10 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
 });
 
 function syncSettings() {
-  const saved = load();
-  useSettingsStore.setState((current) => {
-    const appearance = shallow(current.appearance, saved.appearance) ? current.appearance : saved.appearance;
-    const calendar = shallow(current.calendar, saved.calendar) ? current.calendar : saved.calendar;
-    const update = shallow(current.update, saved.update) ? current.update : saved.update;
-    const modules = shallow(current.modules, saved.modules) ? current.modules : saved.modules;
-    const weather = shallow(current.weather, saved.weather) ? current.weather : saved.weather;
-    if (current.theme === saved.theme && current.language === saved.language
-      && appearance === current.appearance && calendar === current.calendar && update === current.update
-      && modules === current.modules && weather === current.weather) {
-      return current;
-    }
-    return { ...saved, appearance, calendar, update, modules, weather };
-  });
+  let saved: Persisted;
+  try { saved = load(); }
+  catch (error) { useSettingsStore.setState({ persistenceError: String(error) }); return; }
+  useSettingsStore.setState((current) => mergeSaved(current, saved));
 }
 
 // Auxiliary panels run in separate WebViews and need to observe settings saved by the main window.
@@ -261,17 +301,34 @@ document.addEventListener("visibilitychange", () => {
 });
 window.addEventListener("focus", syncSettings);
 
-export async function syncRuntimePreferences() {
-  if (!("__TAURI_INTERNALS__" in window)) return;
-  const { modules } = useSettingsStore.getState();
-  await invoke("runtime_preferences_set", {
-    weatherEnabled: modules.weather,
-    networkEnabled: modules.network,
-  });
+let runtimeSync: Promise<void> | undefined;
+export function syncRuntimePreferences(): Promise<void> {
+  if (!("__TAURI_INTERNALS__" in window)) return Promise.resolve();
+  if (runtimeSync) return runtimeSync;
+  runtimeSync = (async () => {
+    while (true) {
+      const { weather, network } = useSettingsStore.getState().modules;
+      try {
+        await Promise.resolve().then(() => invoke("runtime_preferences_set", { weatherEnabled: weather, networkEnabled: network }));
+      } catch (error) {
+        runtimeSync = undefined;
+        useSettingsStore.setState({ runtimeError: String(error) });
+        throw error;
+      }
+      const current = useSettingsStore.getState().modules;
+      if (current.weather === weather && current.network === network) {
+        // Release before publishing/settling: a queued edit must start a new flight.
+        runtimeSync = undefined;
+        useSettingsStore.setState({ runtimeError: null });
+        return;
+      }
+    }
+  })();
+  return runtimeSync;
 }
 
 useSettingsStore.subscribe((state, previous) => {
-  if (state.modules !== previous.modules) void syncRuntimePreferences().catch(console.error);
+  if (state.modules.weather !== previous.modules.weather || state.modules.network !== previous.modules.network) void syncRuntimePreferences().catch(console.error);
 });
 
 export function effectiveAppearance(theme: Theme, systemDark: boolean, appearance: Appearance) {
@@ -290,6 +347,7 @@ export function applyAppearance(theme: Theme, systemDark: boolean, appearance: A
   root.dataset.theme = dark ? "dark" : "light";
   root.dataset.colorTheme = appearance.colorTheme;
   root.style.setProperty("--blue", accent);
+  root.style.setProperty("--on-accent", accentForeground(accent));
   root.style.setProperty("--chip-soft", `color-mix(in srgb, ${accent} 14%, transparent)`);
   root.style.setProperty("--shell-border", `color-mix(in srgb, ${accent} 32%, var(--line))`);
   root.style.setProperty("--surface-3", `color-mix(in srgb, ${accent} 9%, var(--surface-2))`);

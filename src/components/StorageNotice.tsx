@@ -1,7 +1,7 @@
 import { useEffect, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { translator } from "../data/i18n";
-import { useSettingsStore } from "../stores/settingsStore";
+import { syncRuntimePreferences, useSettingsStore } from "../stores/settingsStore";
 
 type StorageHealth = {
   status: "fresh" | "ok" | "recovered_from_backup" | "both_corrupt" | "unsafe_to_write";
@@ -13,13 +13,17 @@ type StorageHealth = {
   message: string;
 };
 
-export function StorageNotice() {
+export function StorageNotice({ preferencesOnly = false }: { preferencesOnly?: boolean }) {
   const language = useSettingsStore((state) => state.language);
+  const persistenceError = useSettingsStore((state) => state.persistenceError);
+  const runtimeError = useSettingsStore((state) => state.runtimeError);
+  const retryPersistence = useSettingsStore((state) => state.retryPersistence);
+  const [retrying, setRetrying] = useState(false);
   const { t } = translator(language);
   const [health, setHealth] = useState<StorageHealth | null>(null);
   const [error, setError] = useState("");
   useEffect(() => {
-    if (!("__TAURI_INTERNALS__" in window)) return;
+    if (preferencesOnly || !("__TAURI_INTERNALS__" in window)) return;
     let active = true;
     const refresh = () => {
       if (document.hidden) return;
@@ -35,8 +39,19 @@ export function StorageNotice() {
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, []);
+  }, [preferencesOnly]);
 
+  if (persistenceError || runtimeError) return <aside className="storage-notice" role="alert">
+    <strong>{t("storage.title")}</strong>
+    <p>{t(persistenceError ? "storage.preferencesFailed" : "storage.runtimeFailed")}</p>
+    <details><summary>{t("storage.details")}</summary><p>{persistenceError ?? runtimeError}</p></details>
+    <button type="button" className="info-button" disabled={retrying} onClick={() => {
+      setRetrying(true);
+      retryPersistence();
+      void syncRuntimePreferences().catch(console.error).finally(() => setRetrying(false));
+    }}>{t("storage.retry")}</button>
+  </aside>;
+  if (preferencesOnly) return null;
   if (error) return <p className="date-format-error" role="alert">{t("storage.unavailable")}: {error}</p>;
   if (!health || ((health.status === "ok" || health.status === "fresh") && health.last_write_ok)) return null;
   const key = !health.writable ? "blocked" : !health.last_write_ok ? "writeFailed" : health.status;

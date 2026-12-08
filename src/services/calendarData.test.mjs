@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import { test, beforeEach, afterEach } from "node:test";
 import { translator } from "../data/i18n.ts";
+import { holidayOverrides } from "../data/holidayOverrides.ts";
+import { Solar } from "lunar-typescript";
+import { spawnSync } from "node:child_process";
 let {
   getCalendarMeta,
   dateKey,
@@ -769,6 +772,13 @@ test("fallback reads only the requested announcement and does not probe the thir
   assert.equal(urls.length, 2);
   assert.ok(urls.every((url) => url.includes("2040")));
   assert.equal(getHolidayYearInfo(2041).available, false);
+  const previous = JSON.parse(localStorage.getItem(CACHE_KEY)).years[2039];
+  assert.deepEqual(previous.data, { "2039-12-31": { name: "元旦", status: "rest" } });
+  assert.equal(previous.partial, true);
+  // A December fragment must not turn an otherwise unknown year into a known
+  // complete annual schedule for countdowns or working-day calculations.
+  assert.equal(getHolidayYearInfo(2039).available, false);
+  assert.equal(await fetchHolidayYear(2039, false), null);
 });
 
 test("fallback preserves cached December adjustments without requesting a later announcement", async () => {
@@ -1245,4 +1255,305 @@ test("getCachedHolidayYears: remote cached year appears when not built-in", asyn
   const cached = getCachedHolidayYears();
   assert.ok(cached[2037]);
   assert.equal(cached[2037]["2037-01-01"].status, "rest");
+});
+
+// Excerpts from 国办发明电〔2018〕15号, not a fabricated future announcement.
+const announcement2019 = {
+  year: 2019,
+  papers: ["https://www.gov.cn/zhengce/zhengceku/2018-12/06/content_5346276.htm"],
+  days: [
+    { date: "2018-12-29", name: "元旦", isOffDay: false },
+    { date: "2018-12-30", name: "元旦", isOffDay: true },
+    { date: "2018-12-31", name: "元旦", isOffDay: true },
+    { date: "2019-01-01", name: "元旦", isOffDay: true },
+  ],
+};
+
+test("real 2019 announcement is archived offline in its Gregorian years", async () => {
+  for (const entry of announcement2019.days) {
+    const year = Number(entry.date.slice(0, 4));
+    assert.deepEqual((await fetchHolidayYear(year, false))[entry.date], {
+      name: entry.name, status: entry.isOffDay ? "rest" : "workday",
+    });
+    assert.equal(getCachedHolidayYears()[year === 2018 ? 2019 : 2018][entry.date], undefined);
+  }
+  assert.deepEqual(getHolidayCountdown(new Date(2018, 11, 28), getCachedHolidayYears()), {
+    kind: "upcoming", name: "元旦", date: "2018-12-30", days: 2,
+  });
+  assert.deepEqual(getHolidayCountdown(new Date(2018, 11, 30), getCachedHolidayYears()), {
+    kind: "current", name: "元旦", date: "2019-01-01", days: 3,
+  });
+});
+
+test("real 2019 fallback fixture parses cross-year entries without putting them in the title year", async () => {
+  // Temporarily exercise the network parser for an already-curated historical
+  // year; production still never polls built-in years or browsed past years.
+  const curated = holidayOverrides[2019];
+  delete holidayOverrides[2019];
+  try {
+    setRequestDate(2019, 11, 6);
+    globalThis.fetch = async (url) => ({ ok: true, status: 200, json: async () => url.includes("timor")
+      ? { code: 0, holiday: {} } : announcement2019 });
+    assert.deepEqual(await fetchHolidayYear(2019), { "2019-01-01": { name: "元旦", status: "rest" } });
+    const cache = JSON.parse(localStorage.getItem(CACHE_KEY));
+    assert.equal(cache.years[2018].data["2018-12-29"].status, "workday");
+    assert.equal(cache.years[2018].data["2018-12-31"].status, "rest");
+    assert.equal(cache.years[2019].data["2018-12-31"], undefined);
+    assert.equal((await fetchHolidayYear(2018, false))["2018-12-31"].status, "rest");
+  } finally {
+    holidayOverrides[2019] = curated;
+  }
+});
+
+for (const source of ["primary", "fallback"]) {
+  test(`${source} splits previous December, merges a complete previous cache and survives reload`, async () => {
+    setRequestDate(2040);
+    localStorage.setItem(CACHE_KEY, JSON.stringify({ schema: 1, years: {
+      2039: { year: 2039, source: "old source", version: "old version", fetchedAt: 1, data: {
+        "2039-05-01": { name: "劳动节", status: "rest" },
+        "2039-12-31": { name: "旧安排", status: "workday" },
+      } },
+    } }));
+    const days = announcement2019.days.map((entry) => ({ ...entry, date: entry.date.replace("2018", "2039").replace("2019", "2040") }));
+    const urls = [];
+    globalThis.fetch = async (url) => {
+      urls.push(url);
+      return { ok: true, status: 200, json: async () => url.includes("timor")
+        ? source === "primary" ? { code: 0, holiday: Object.fromEntries(days.map((d) => [d.date, { ...d, holiday: d.isOffDay }])) } : { code: 0, holiday: {} }
+        : holidayCnPayload(2040, days) };
+    };
+    const current = await fetchHolidayYear(2040);
+    assert.deepEqual(Object.keys(current), ["2040-01-01"]);
+    const previous = await fetchHolidayYear(2039, false);
+    assert.equal(previous["2039-05-01"].status, "rest");
+    assert.equal(previous["2039-12-29"].status, "workday");
+    assert.equal(previous["2039-12-31"].status, "rest");
+    assert.strictEqual(previous, await fetchHolidayYear(2039, false));
+    assert.strictEqual(current, getCachedHolidayYears()[2040]);
+    const info = getHolidayYearInfo(2039);
+    assert.match(info.source, /old source \+ /);
+    assert.match(info.version, /old version \+ /);
+    assert.equal(info.fetchedAt, 1); // supplement cannot freshen an old full year
+    const reloaded = await import(`./calendarData.ts?reload=${++moduleVersion}`);
+    assert.deepEqual(await reloaded.fetchHolidayYear(2039, false), previous);
+    assert.deepEqual(reloaded.getHolidayYearInfo(2039), info);
+    assert.equal(urls.length, source === "primary" ? 1 : 2);
+  });
+}
+
+test("next announcement supplements a built-in December without replacing curated rules", async () => {
+  const builtIn = await fetchHolidayYear(2027, false);
+  globalThis.fetch = async (url) => ({ ok: true, status: 200, json: async () => url.includes("timor")
+    ? { code: 0, holiday: {} } : holidayCnPayload(2028, [
+      { date: "2027-12-30", name: "元旦", isOffDay: false },
+      { date: "2027-12-31", name: "元旦", isOffDay: true },
+      { date: "2028-01-01", name: "元旦", isOffDay: true },
+    ]) });
+  await fetchHolidayYear(2028);
+  const merged = await fetchHolidayYear(2027, false);
+  assert.notStrictEqual(merged, builtIn);
+  assert.strictEqual(merged, await fetchHolidayYear(2027));
+  assert.strictEqual(merged, getCachedHolidayYears()[2027]);
+  assert.equal(merged["2027-12-30"].status, "workday");
+  assert.equal(merged["2027-12-31"].status, "rest");
+  assert.equal(merged["2027-01-31"].status, "workday");
+  assert.equal(builtIn["2027-12-31"], undefined);
+  assert.equal(getCalendarMeta(new Date(2027, 11, 31)).holidayStatus, "rest");
+  assert.equal(getHolidayYearInfo(2027).builtIn, true);
+  assert.match(getHolidayYearInfo(2027).source, /内置整理数据 \+ holiday-cn/);
+  const reloaded = await import(`./calendarData.ts?reload=${++moduleVersion}`);
+  assert.deepEqual(await reloaded.fetchHolidayYear(2027, false), merged);
+  // Even explicitly supplement-tagged December must not reverse a curated date.
+  const cache = JSON.parse(localStorage.getItem(CACHE_KEY));
+  cache.years[2018] = { year: 2018, source: "fallback", version: "test", fetchedAt: 1,
+    data: { "2018-12-29": { name: "wrong", status: "rest" } },
+    december: { data: { "2018-12-29": { name: "wrong", status: "rest" } }, source: "fallback", version: "test", fetchedAt: 1 } };
+  localStorage.setItem(CACHE_KEY, JSON.stringify(cache));
+  assert.equal((await fetchHolidayYear(2018, false))["2018-12-29"].status, "workday");
+});
+
+test("ordinary fallback cache cannot add unverified dates to a built-in year", async () => {
+  localStorage.setItem(CACHE_KEY, JSON.stringify({ schema: 1, years: {
+    2027: { year: 2027, source: "fallback", version: "test", fetchedAt: 1, data: {
+      "2027-01-31": { name: "wrong", status: "rest" },
+      "2027-12-31": { name: "unverified", status: "rest" },
+    } },
+  } }));
+  assert.strictEqual(await fetchHolidayYear(2027, false), holidayOverrides[2027]);
+  assert.equal(getCalendarMeta(new Date(2027, 11, 31)).holidayStatus, undefined);
+});
+
+test("a partial December can later join a complete year without suppressing its fetch", async () => {
+  setRequestDate(2040);
+  globalThis.fetch = async (url) => ({ ok: true, status: 200, json: async () => url.includes("timor")
+    ? { code: 0, holiday: {} } : holidayCnPayload(2040, [
+      { date: "2039-12-31", name: "following announcement", isOffDay: true },
+      { date: "2040-01-01", name: "元旦", isOffDay: true },
+    ]) });
+  await fetchHolidayYear(2040);
+  assert.equal(getCachedHolidayYears()[2039], undefined);
+  setRequestDate(2039); // exercise promotion with no complete annual cache
+  let calls = 0;
+  globalThis.fetch = async () => { calls++; return { ok: true, status: 200, json: async () => ({ code: 0, holiday: {
+    a: { date: "2039-01-01", name: "元旦", holiday: true },
+    b: { date: "2039-12-31", name: "ordinary annual fallback", holiday: false },
+  } }) }; };
+  const full = await fetchHolidayYear(2039);
+  assert.equal(calls, 1);
+  assert.equal(full["2039-01-01"].status, "rest");
+  assert.equal(full["2039-12-31"].name, "following announcement");
+  assert.equal(getHolidayYearInfo(2039).available, true);
+  assert.equal(getHolidayYearInfo(2039).version, "timor + holiday-cn");
+  assert.strictEqual(full, getCachedHolidayYears()[2039]);
+  assert.equal(JSON.parse(localStorage.getItem(CACHE_KEY)).years[2039].partial, undefined);
+});
+
+test("a cancelled cross-year response cannot leak a December supplement", async () => {
+  let complete;
+  let started;
+  const ready = new Promise((resolve) => { started = resolve; });
+  globalThis.fetch = async () => ({ ok: true, status: 200, json: () => new Promise((resolve) => {
+    complete = () => resolve({ code: 0, holiday: {
+      a: { date: "2027-12-31", name: "元旦", holiday: true },
+      b: { date: "2028-01-01", name: "元旦", holiday: true },
+    } });
+    started();
+  }) });
+  const pending = fetchHolidayYear(2028);
+  await ready;
+  cancelHolidayRequests();
+  complete();
+  assert.equal(await pending, null);
+  assert.equal(getCachedHolidayYears()[2027]["2027-12-31"], undefined);
+  assert.equal(JSON.parse(localStorage.getItem(CACHE_KEY)).years[2027], undefined);
+});
+
+for (const failure of ["read", "write", "missing", "stale-write"]) {
+  test(`successful network data remains in memory with ${failure} storage`, async () => {
+    const storage = localStorage;
+    if (failure === "stale-write") storage.setItem(CACHE_KEY, JSON.stringify({ schema: 1, years: {
+      2028: { year: 2028, source: "old", version: "old", fetchedAt: 1, data: { "2028-01-01": { name: "old", status: "workday" } } },
+    } }));
+    if (failure === "missing") delete globalThis.localStorage;
+    else globalThis.localStorage = {
+      getItem: (key) => { if (failure === "read") throw new Error("blocked"); return storage.getItem(key); },
+      setItem: () => { throw new Error("quota"); },
+    };
+    let calls = 0;
+    globalThis.fetch = async () => { calls++; return { ok: true, status: 200, json: async () => primaryPayload(2028) }; };
+    const data = await fetchHolidayYear(2028);
+    assert.ok(data);
+    assert.strictEqual(await fetchHolidayYear(2028), data);
+    assert.strictEqual(await fetchHolidayYear(2028, false), data);
+    assert.strictEqual(getCachedHolidayYears()[2028], data);
+    assert.equal(getHolidayYearInfo(2028).version, "timor");
+    assert.equal(calls, 1);
+    setRequestDate(2028, 10, 10);
+    assert.ok(await fetchHolidayYear(2028));
+    assert.equal(calls, 2);
+  });
+}
+
+test("sparse official holiday fixtures have complete recorded breaks without weekend guessing", () => {
+  const years = getCachedHolidayYears();
+  for (const [start, end, name] of [
+    ["2014-04-05", "2014-04-07", "清明节"],
+    ["2014-05-31", "2014-06-02", "端午节"],
+    ["2014-09-06", "2014-09-08", "中秋节"],
+    ["2024-06-08", "2024-06-10", "端午节"],
+  ]) {
+    const date = new Date(`${start}T12:00:00`);
+    assert.deepEqual(getHolidayCountdown(date, years), { kind: "current", name, date: end, days: 3 });
+    date.setDate(date.getDate() - 1);
+    assert.deepEqual(getHolidayCountdown(date, years), { kind: "upcoming", name, date: start, days: 1 });
+  }
+  // Neither a neighbouring ordinary weekend nor encouraged annual leave is
+  // part of the officially specified interval.
+  for (const key of ["2014-01-04", "2015-09-26", "2024-02-09", "2027-06-12", "2027-09-18"]) {
+    const date = new Date(`${key}T12:00:00`);
+    assert.equal(years[date.getFullYear()][key], undefined);
+    assert.notEqual(getHolidayCountdown(date, years)?.kind, "current");
+  }
+});
+
+test("all curated years record the complete published rest intervals in their actual year", () => {
+  // Annual 国务院办公厅 notices, including the 2015 memorial and 2020 extension.
+  // MM-DD ranges deliberately do not absorb neighbouring ordinary weekends.
+  const intervals = {
+    2007: "01-01/01-03 02-18/02-24 05-01/05-07 10-01/10-07 12-30/12-31",
+    2008: "01-01 02-06/02-12 04-04/04-06 05-01/05-03 06-07/06-09 09-13/09-15 09-29/10-05",
+    2009: "01-01/01-03 01-25/01-31 04-04/04-06 05-01/05-03 05-28/05-30 10-01/10-08",
+    2010: "01-01/01-03 02-13/02-19 04-03/04-05 05-01/05-03 06-14/06-16 09-22/09-24 10-01/10-07",
+    2011: "01-01/01-03 02-02/02-08 04-03/04-05 04-30/05-02 06-04/06-06 09-10/09-12 10-01/10-07",
+    2012: "01-01/01-03 01-22/01-28 04-02/04-04 04-29/05-01 06-22/06-24 09-30/10-07",
+    2013: "01-01/01-03 02-09/02-15 04-04/04-06 04-29/05-01 06-10/06-12 09-19/09-21 10-01/10-07",
+    2014: "01-01 01-31/02-06 04-05/04-07 05-01/05-03 05-31/06-02 09-06/09-08 10-01/10-07",
+    2015: "01-01/01-03 02-18/02-24 04-04/04-06 05-01/05-03 06-20/06-22 09-03/09-05 09-27 10-01/10-07",
+    2016: "01-01/01-03 02-07/02-13 04-02/04-04 04-30/05-02 06-09/06-11 09-15/09-17 10-01/10-07 12-31",
+    2017: "01-01/01-02 01-27/02-02 04-02/04-04 04-29/05-01 05-28/05-30 10-01/10-08 12-30/12-31",
+    2018: "01-01 02-15/02-21 04-05/04-07 04-29/05-01 06-16/06-18 09-22/09-24 10-01/10-07 12-30/12-31",
+    2019: "01-01 02-04/02-10 04-05/04-07 05-01/05-04 06-07/06-09 09-13/09-15 10-01/10-07",
+    2020: "01-01 01-24/02-02 04-04/04-06 05-01/05-05 06-25/06-27 10-01/10-08",
+    2021: "01-01/01-03 02-11/02-17 04-03/04-05 05-01/05-05 06-12/06-14 09-19/09-21 10-01/10-07",
+    2022: "01-01/01-03 01-31/02-06 04-03/04-05 04-30/05-04 06-03/06-05 09-10/09-12 10-01/10-07 12-31",
+    2023: "01-01/01-02 01-21/01-27 04-05 04-29/05-03 06-22/06-24 09-29/10-06 12-30/12-31",
+    2024: "01-01 02-10/02-17 04-04/04-06 05-01/05-05 06-08/06-10 09-15/09-17 10-01/10-07",
+    2025: "01-01 01-28/02-04 04-04/04-06 05-01/05-05 05-31/06-02 10-01/10-08",
+    2026: "01-01/01-03 02-15/02-23 04-04/04-06 05-01/05-05 06-19/06-21 09-25/09-27 10-01/10-07",
+    2027: "01-01/01-03 02-05/02-13 04-03/04-05 05-01/05-05 06-09 09-15 10-01/10-07",
+  };
+  for (const [year, ranges] of Object.entries(intervals)) {
+    const expected = [];
+    for (const range of ranges.split(" ")) {
+      const [a, b = a] = range.split("/");
+      for (const day = new Date(`${year}-${a}T12:00:00`); dateKey(day) <= `${year}-${b}`; day.setDate(day.getDate() + 1)) expected.push(dateKey(day));
+    }
+    const actual = Object.entries(holidayOverrides[year]);
+    assert.deepEqual(actual.filter(([, v]) => v.status === "rest").map(([key]) => key).sort(), expected.sort(), year);
+    assert.ok(actual.every(([key]) => key.startsWith(`${year}-`)), year);
+  }
+  assert.equal(holidayOverrides[2007]["2007-12-29"].status, "workday");
+  assert.equal(holidayOverrides[2011]["2011-12-31"].status, "workday");
+});
+
+test("lunar cache is date-keyed, bounded and never caches holiday-year overlays", (context) => {
+  let calls = 0;
+  const original = Solar.fromYmd;
+  context.mock.method(Solar, "fromYmd", function (...args) { calls++; return original.apply(this, args); });
+  const date = new Date(2024, 5, 10, 12);
+  const initial = getCalendarMeta(date);
+  assert.equal(calls, 1);
+  const overlay = { 2024: { "2024-06-10": { name: "custom", status: "workday" } } };
+  assert.equal(getCalendarMeta(new Date(2024, 5, 10, 23, 59), overlay).holidayStatus, "workday");
+  overlay[2024]["2024-06-10"].status = "rest";
+  assert.equal(getCalendarMeta(date, overlay).holidayStatus, "rest");
+  assert.equal(calls, 1);
+  assert.deepEqual(getCalendarMeta(date), initial);
+  const year504 = Array.from({ length: 504 }, (_, i) => new Date(2026, 0, i + 1, 12));
+  year504.forEach((day) => getCalendarMeta(day));
+  const coldCalls = calls;
+  year504.forEach((day) => getCalendarMeta(day));
+  assert.equal(calls, coldCalls);
+  for (let i = 0; i < 2050; i++) getCalendarMeta(new Date(2040, 0, i + 1, 12));
+  const beforeEviction = calls;
+  assert.deepEqual(getCalendarMeta(date), initial);
+  assert.equal(calls, beforeEviction + 1);
+});
+
+test("date-keyed lunar metadata and corrected countdowns are independent of timezone offsets", () => {
+  const url = new URL("./calendarData.ts", import.meta.url).href;
+  const script = `
+    import assert from 'node:assert/strict';
+    import {getCalendarMeta,getHolidayCountdown,getCachedHolidayYears} from ${JSON.stringify(url)};
+    const years=getCachedHolidayYears();
+    assert.equal(getCalendarMeta(new Date(2024,5,10,23,59)).holiday,'端午节');
+    assert.equal(getHolidayCountdown(new Date(2014,4,31,23,59),years).days,3);
+    assert.equal(getHolidayCountdown(new Date(2018,11,30,23,59),years).days,3);
+    assert.equal(getCalendarMeta(new Date(1900,0,1,12)).lunarDay,'初一');
+    assert.ok(getCalendarMeta(new Date(2100,11,31,12)).lunarDay);
+  `;
+  for (const TZ of ["America/New_York", "Asia/Shanghai", "Pacific/Auckland"]) {
+    const run = spawnSync(process.execPath, ["--experimental-strip-types", "--input-type=module", "-e", script], { env: { ...process.env, TZ }, encoding: "utf8" });
+    assert.equal(run.status, 0, `${TZ}: ${run.stderr}`);
+  }
 });

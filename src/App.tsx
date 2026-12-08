@@ -1,25 +1,21 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getVersion } from "@tauri-apps/api/app";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { startVisibleClock } from "./services/visibleClock";
 import { createDailyCalendarOpenHandler } from "./services/dailyCalendarOpen";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { fetchHolidayYear, getCalendarMeta, dateKey, getCachedHolidayYears, cancelHolidayRequests, getHolidayCountdown, type HolidayYear } from "./services/calendarData";
 import type { Huangli } from "./services/huangli";
-import { useInfoStore } from "./stores/infoStore";
+import { isDetailModuleAvailable } from "./services/modulePreferences";
 import {
   useSettingsStore,
-  syncRuntimePreferences,
   effectiveAppearance,
   applyAppearance,
   resolveLanguage,
   type Theme,
 } from "./stores/settingsStore";
 import { translator } from "./data/i18n";
-import type { UpdateCheck, UpdateStatus } from "./services/ipc";
-import { updateApi } from "./services/ipc";
 import { HeaderWeather, WeatherCard } from "./components/WeatherCard";
 import { WorldClockStrip } from "./components/WorldClockStrip";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -27,6 +23,9 @@ import { AppearancePanel } from "./components/AppearancePanel";
 import { StorageNotice } from "./components/StorageNotice";
 import { YearSummaryText } from "./components/YearSummary";
 import { useCountdownCalendar } from "./hooks/useCountdownCalendar";
+import { useUpdates } from "./hooks/useUpdates";
+import { useVisibleDate } from "./hooks/useVisibleDate";
+import { calendarKeyAction, menuFocusIndex } from "./services/calendarKeyboard";
 import { nextCountdownText } from "./services/countdown";
 import { parseCivilDate } from "./services/dateTools";
 import { DateJumpDialog } from "./components/DateJumpDialog";
@@ -46,42 +45,11 @@ type CalendarDay = {
 };
 
 type CalendarView = "month" | "year";
-const IGNORED_UPDATE_KEY = "calendar-ignored-update";
 const REPOSITORY_URL = "https://github.com/l9rw/dogeCalendar";
 const FEEDBACK_URL = `mailto:i@l9rw.cn?subject=${encodeURIComponent("dogeCalendar 意见反馈")}`;
 
 function useVisibleToday() {
-  const [today, setToday] = useState(() => dateKey(new Date()));
-  useEffect(() => {
-    const nativeWindow = "__TAURI_INTERNALS__" in window ? getCurrentWindow() : null;
-    const clock = startVisibleClock({
-      isVisible: () => nativeWindow ? nativeWindow.isVisible() : !document.hidden,
-      update: (date) => setToday(dateKey(date)),
-      schedule: (callback, delay) => window.setTimeout(callback, delay),
-      cancel: (timer) => window.clearTimeout(timer),
-      interval: "day",
-      onError: console.error,
-    });
-    const refresh = () => { void clock.refresh(); };
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    if (nativeWindow) {
-      void nativeWindow.onFocusChanged(refresh).then((dispose) => {
-        if (disposed) dispose();
-        else { unlisten = dispose; refresh(); }
-      }).catch(console.error);
-    }
-    document.addEventListener("visibilitychange", refresh);
-    window.addEventListener("focus", refresh);
-    return () => {
-      disposed = true;
-      clock.dispose();
-      unlisten?.();
-      document.removeEventListener("visibilitychange", refresh);
-      window.removeEventListener("focus", refresh);
-    };
-  }, []);
-  return today;
+  return dateKey(useVisibleDate("day"));
 }
 
 function useAppearanceEffect() {
@@ -223,83 +191,39 @@ function parseDetailDate(value: string | null) {
   return (value ? parseCivilDate(value) : null) ?? new Date();
 }
 
-function DetailPanel() {
-  const today = useVisibleToday();
-  const language = useSettingsStore((state) => state.language);
-  const modules = useSettingsStore((state) => state.modules);
-  const { t, inChinese } = useMemo(() => translator(language), [language]);
-  const [selected, setSelected] = useState(() => {
-    const date = new URLSearchParams(window.location.search).get("date");
-    return parseDetailDate(date);
-  });
-  const [showHuangliDetails, setShowHuangliDetails] = useState(false);
-  const [calculateHuangli, setCalculateHuangli] = useState<((date: Date) => Huangli) | null>(null);
-  const huangli = useMemo(() => modules.almanac ? calculateHuangli?.(selected) ?? null : null, [calculateHuangli, selected, modules.almanac]);
-  const hasHuangliDetails = !!(huangli?.zhushen || huangli?.taishen || huangli?.pengsheng);
-  const selectedMeta = getCalendarMeta(selected);
-  const selectedDate = dateKey(selected);
+function DetailCountdowns({ selectedDate, onAdd }: { selectedDate: string; onAdd: () => void }) {
+  const { t, inChinese } = useTranslator();
   const countdowns = useCountdownCalendar(selectedDate, selectedDate);
   const native = "__TAURI_INTERNALS__" in window;
-  const [settingsFailed, setSettingsFailed] = useState(false);
-  const openDetailSettings = async (view: "countdown" | "modules") => {
-    setSettingsFailed(false);
-    try { await invoke("open_detail_settings", { view, date: view === "countdown" ? selectedDate : null }); }
-    catch { setSettingsFailed(true); }
-  };
+  return (
+    <section className="detail-countdowns" aria-label={t("countdown.forDay")}>
+      <div className="countdown-section-heading"><h2>{t("countdown.forDay")}</h2>
+        <button type="button" className="countdown-link" disabled={!native} onClick={onAdd}>{t("countdown.newForDay")}</button>
+      </div>
+      {countdowns?.data?.occurrences.length ? <ul>{countdowns.data.occurrences.map((item) => {
+        const date = new Date(item.target_at * 1000);
+        return <li key={`${item.id}:${item.target_at}`}><time dateTime={date.toISOString()}>{date.toLocaleTimeString(inChinese ? "zh-CN" : "en-US", { hour: "2-digit", minute: "2-digit" })}</time><span>{item.title}</span></li>;
+      })}</ul> : <p>{t(!native ? "countdown.nativeOnly" : countdowns?.failed ? "countdown.loadFailed" : countdowns?.data ? "countdown.noneForDay" : "countdown.loading")}</p>}
+    </section>
+  );
+}
+
+function DetailAlmanac({ selected, holiday }: { selected: Date; holiday?: string }) {
+  const { t } = useTranslator();
+  const [showHuangliDetails, setShowHuangliDetails] = useState(false);
+  const [huangli, setHuangli] = useState<Huangli | null>(null);
+  const hasHuangliDetails = !!(huangli?.zhushen || huangli?.taishen || huangli?.pengsheng);
 
   useEffect(() => {
-    if (!modules.almanac) return;
     let active = true;
     void import("./services/huangli").then(({ getHuangli }) => {
-      if (active) setCalculateHuangli(() => getHuangli);
+      if (active) setHuangli(getHuangli(selected));
     });
     return () => { active = false; };
-  }, [modules.almanac]);
-
-  useEffect(() => {
-    if (!native) return;
-    let disposed = false;
-    const listener = getCurrentWindow().listen<string>("detail-date-changed", (event) => {
-      if (!disposed) {
-        setSelected(parseDetailDate(event.payload));
-        setShowHuangliDetails(false);
-        setSettingsFailed(false);
-      }
-    });
-    return () => { disposed = true; void listener.then((dispose) => dispose()).catch(console.error); };
-  }, [native]);
+  }, [selected]);
 
   return (
-    <main className="aux-shell detail-panel" aria-label={t("dateDetail")}>
-      <button className="popover-close" onClick={() => invoke("close_aux_panel", { panel: "detail" })} aria-label={t("settings.close")}>×</button>
-      <div className="detail-topline">
-        <img className="detail-mascot" src="/icon.png" alt="Doge" />
-        <span className="detail-title">dogeCalendar</span>
-        {dateKey(selected) === today && <span className="today-badge">{t("today")}</span>}
-      </div>
-      <div className="detail-date">
-        <span className="detail-day">{selected.getDate()}</span>
-        <div>
-          <strong>{selected.toLocaleDateString(inChinese ? "zh-CN" : "en-US", { year: "numeric", month: "long" })}</strong>
-          <span>{t(`weekday.full.${weekdayKeys()[selected.getDay()]}`)}</span>
-        </div>
-      </div>
-      <div className="detail-lunar"><span>{selectedMeta.lunar}</span><span>{t("lunar")}</span></div>
-      <section className="detail-countdowns" aria-label={t("countdown.forDay")}>
-        <div className="countdown-section-heading"><h2>{t("countdown.forDay")}</h2>
-          <button type="button" className="countdown-link" disabled={!native} onClick={() => void openDetailSettings("countdown")}>{t("countdown.newForDay")}</button>
-        </div>
-        {countdowns?.data?.occurrences.length ? <ul>{countdowns.data.occurrences.map((item) => {
-          const date = new Date(item.target_at * 1000);
-          return <li key={`${item.id}:${item.target_at}`}><time dateTime={date.toISOString()}>{date.toLocaleTimeString(inChinese ? "zh-CN" : "en-US", { hour: "2-digit", minute: "2-digit" })}</time><span>{item.title}</span></li>;
-        })}</ul> : <p>{t(!native ? "countdown.nativeOnly" : countdowns?.failed ? "countdown.loadFailed" : countdowns?.data ? "countdown.noneForDay" : "countdown.loading")}</p>}
-      </section>
-      {!modules.almanac && !modules.weather && <div className="detail-modules-hint"><span>{t("modules.detailEmpty")}</span>
-        <button type="button" className="countdown-link" disabled={!native} onClick={() => void openDetailSettings("modules")}>{t("modules.openSettings")}</button>
-      </div>}
-      {settingsFailed && <p role="alert" className="date-format-error">{t("modules.openFailed")}</p>}
-      {modules.weather && <WeatherCard selectedDate={selectedDate} />}
-      {modules.almanac && <><div className="detail-divider" />
+    <section aria-label={t("modules.almanac")}>
       <div className="detail-almanac">
         <div className="detail-section"><span className="section-label">{t("almanac.yi")}</span><p>{huangli ? huangli.yi.join(" · ") : t("almanac.loading")}</p></div>
         <div className="detail-section detail-section-muted"><span className="section-label">{t("almanac.ji")}</span><p>{huangli ? huangli.ji.join(" · ") : t("almanac.loading")}</p></div>
@@ -323,7 +247,7 @@ function DetailPanel() {
         )}</span>}
         {huangli?.xingzuo && <span><i>{t("almanac.constellation")}</i>{huangli.xingzuo}</span>}
         {huangli?.jieqi && <span><i>{t("almanac.term")}</i>{huangli.jieqi}</span>}
-        {selectedMeta.holiday && <span><i>{t("almanac.festival")}</i>{selectedMeta.holiday}</span>}
+        {holiday && <span><i>{t("almanac.festival")}</i>{holiday}</span>}
       </div>
       {hasHuangliDetails && (
         <div className="side-holiday-card" id="huangli-details" hidden={!showHuangliDetails}>
@@ -331,7 +255,73 @@ function DetailPanel() {
           {huangli?.taishen && <div className="holiday-lines"><p>{t("almanac.fetal")} · {huangli.taishen}</p></div>}
           {huangli?.pengsheng && <div className="holiday-lines"><p>{t("almanac.pengzu")} · {huangli.pengsheng}</p></div>}
         </div>
-      )}</>}
+      )}
+    </section>
+  );
+}
+
+function DetailPanel() {
+  const today = useVisibleToday();
+  const { t, inChinese } = useTranslator();
+  const modules = useSettingsStore((state) => state.modules);
+  const layout = useSettingsStore((state) => state.detailModules);
+  const visibleModules = layout.filter(({ id, visible }) => visible && isDetailModuleAvailable(id, modules));
+  const [selected, setSelected] = useState(() => parseDetailDate(new URLSearchParams(window.location.search).get("date")));
+  const selectedDate = dateKey(selected);
+  const selectedMeta = getCalendarMeta(selected);
+  const native = "__TAURI_INTERNALS__" in window;
+  const [settingsFailed, setSettingsFailed] = useState(false);
+  const openDetailSettings = async (view: "countdown" | "modules") => {
+    setSettingsFailed(false);
+    try { await invoke("open_detail_settings", { view, date: selectedDate }); }
+    catch { setSettingsFailed(true); }
+  };
+
+  useEffect(() => {
+    if (!native) return;
+    let disposed = false;
+    const listener = getCurrentWindow().listen<string>("detail-date-changed", (event) => {
+      if (!disposed) {
+        setSelected(parseDetailDate(event.payload));
+        setSettingsFailed(false);
+      }
+    });
+    return () => { disposed = true; void listener.then((dispose) => dispose()).catch(console.error); };
+  }, [native]);
+
+  return (
+    <main className="aux-shell detail-panel" aria-label={t("dateDetail")}>
+      <button type="button" className="popover-close detail-layout-button" disabled={!native}
+        aria-label={t("modules.openSettings")} title={t("modules.openSettings")} onClick={() => void openDetailSettings("modules")}>
+        <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" strokeWidth="1.5" strokeLinecap="round" aria-hidden="true" focusable="false">
+          <path d="M2 5h3m4 0h5M2 11h6m4 0h2" /><circle cx="7" cy="5" r="2" /><circle cx="10" cy="11" r="2" />
+        </svg>
+      </button>
+      <button className="popover-close" onClick={() => invoke("close_aux_panel", { panel: "detail" })} aria-label={t("settings.close")}>×</button>
+      <div className="detail-topline">
+        <img className="detail-mascot" src="/icon.png" alt="Doge" />
+        <span className="detail-title">dogeCalendar</span>
+        {selectedDate === today && <span className="today-badge">{t("today")}</span>}
+      </div>
+      <div className="detail-date">
+        <span className="detail-day">{selected.getDate()}</span>
+        <div>
+          <strong>{selected.toLocaleDateString(inChinese ? "zh-CN" : "en-US", { year: "numeric", month: "long" })}</strong>
+          <span>{t(`weekday.full.${weekdayKeys()[selected.getDay()]}`)}</span>
+        </div>
+      </div>
+      <div className="detail-stack">
+        {visibleModules.map(({ id }) => {
+          switch (id) {
+            case "lunar": return <div key={id} className="detail-lunar"><span>{selectedMeta.lunar}</span><span>{t("lunar")}</span></div>;
+            case "countdown": return <DetailCountdowns key={id} selectedDate={selectedDate} onAdd={() => void openDetailSettings("countdown")} />;
+            case "weather": return <WeatherCard key={id} selectedDate={selectedDate} />;
+            case "almanac": return <DetailAlmanac key={`${id}:${selectedDate}`} selected={selected} holiday={selectedMeta.holiday} />;
+          }
+        })}
+        {!visibleModules.length && <p className="detail-modules-hint">{t("modules.detailEmpty")}</p>}
+        {settingsFailed && <p role="alert" className="date-format-error">{t("modules.openFailed")}</p>}
+      </div>
     </main>
   );
 }
@@ -347,38 +337,11 @@ function AuxiliaryPanel({ panel }: { panel: "detail" | "clock" | "appearance" })
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   }, [panel]);
-  useEffect(() => {
-    if (panel !== "clock" || !clocksEnabled) return;
-    let timer: number | undefined;
-    const stop = () => {
-      if (timer !== undefined) {
-        window.clearInterval(timer);
-        timer = undefined;
-      }
-    };
-    const start = () => {
-      if (timer === undefined && !document.hidden) {
-        timer = window.setInterval(() => void useInfoStore.getState().loadClocks().catch(console.error), 60000);
-      }
-    };
-    const onVisibility = () => (document.hidden ? stop() : start());
-    const refresh = () => { if (!document.hidden) void useInfoStore.getState().loadClocks().catch(console.error); };
-    start();
-    document.addEventListener("visibilitychange", onVisibility);
-    document.addEventListener("visibilitychange", refresh);
-    window.addEventListener("focus", refresh);
-    return () => {
-      stop();
-      document.removeEventListener("visibilitychange", onVisibility);
-      document.removeEventListener("visibilitychange", refresh);
-      window.removeEventListener("focus", refresh);
-    };
-  }, [panel, clocksEnabled]);
   if (panel === "detail") return <DetailPanel />;
   if (panel === "appearance") return <AppearancePanel dark={dark} onClose={() => void invoke("close_aux_panel", { panel }).catch(console.error)} />;
   return (
     <main className="aux-shell clock-panel" aria-label={t("worldTime")}>
-      <button className="popover-close" onClick={() => invoke("close_aux_panel", { panel })} aria-label={t("settings.close")}>×</button>
+      <button className="popover-close" onClick={() => void invoke("close_aux_panel", { panel }).catch(console.error)} aria-label={t("settings.close")}>×</button>
       {clocksEnabled ? <WorldClockStrip /> : <p className="settings-description">{t("modules.disabled")}</p>}
     </main>
   );
@@ -397,7 +360,6 @@ function CalendarApp() {
   const { t, inChinese } = useTranslator();
   const theme = useSettingsStore((state) => state.theme);
   const calendar = useSettingsStore((state) => state.calendar);
-  const updatePrefs = useSettingsStore((state) => state.update);
   const modules = useSettingsStore((state) => state.modules);
   const [cursor, setCursor] = useState(() => new Date(now.getFullYear(), now.getMonth(), 1));
   const [selected, setSelected] = useState(now);
@@ -407,11 +369,11 @@ function CalendarApp() {
   const [detailRequest, setDetailRequest] = useState<{ seq: number; date?: string }>({ seq: 0 });
   const [infoPanel, setInfoPanel] = useState<"about" | null>(null);
   const [feedbackFailed, setFeedbackFailed] = useState(false);
-  const [appVersion, setAppVersion] = useState("");
-  const [updateStatus, setUpdateStatus] = useState<UpdateStatus>("idle");
-  const [updateRelease, setUpdateRelease] = useState<UpdateCheck["release"]>(null);
-  const [updateError, setUpdateError] = useState("");
+  const { currentVersion: appVersion, status: updateStatus, release: updateRelease, error: updateError,
+    progress: updateProgress, cancelling: updateCancelling, controller: updates } = useUpdates();
   const [showToolbarMenu, setShowToolbarMenu] = useState(false);
+  const toolbarMenu = useRef<HTMLDivElement>(null);
+  const toolbarToggle = useRef<HTMLButtonElement>(null);
   const [showDateJump, setShowDateJump] = useState(false);
   const [holidayYears, setHolidayYears] = useState<Record<number, HolidayYear>>(getCachedHolidayYears);
   const wheelGesture = useRef({ lastEvent: -Infinity, delta: 0, handled: false });
@@ -422,6 +384,9 @@ function CalendarApp() {
   );
 
   const cursorYear = cursor.getFullYear();
+  const yearMonths = useMemo(() => view === "year"
+    ? Array.from({ length: 12 }, (_, month) => buildMonth(cursorYear, month, holidayYears, calendar.weekStart, false)) : [],
+  [view, cursorYear, holidayYears, calendar.weekStart, today]);
   const showMonthGrid = view === "month" && !showSettings && !infoPanel;
   const countdowns = useCountdownCalendar(showMonthGrid ? dateKey(days[0].date) : today, showMonthGrid ? dateKey(days[days.length - 1].date) : today);
   const markedDates = useMemo(() => new Set(countdowns?.data?.occurrences.map((item) => dateKey(new Date(item.target_at * 1000)))), [countdowns?.data]);
@@ -480,11 +445,14 @@ function CalendarApp() {
       const currentYear = new Date().getFullYear();
       const visibleYears = calendar.showHolidays
         ? Array.from(new Set([currentYear, currentYear + 1, ...(view === "year" ? [cursorYear] : days.map((day) => day.date.getFullYear()))]))
-        : [currentYear];
-      await Promise.all(visibleYears.map(async (year) => {
-        const data = await fetchHolidayYear(year, modules.network);
-        if (active && data) setHolidayYears((current) => current[year] === data ? current : { ...current, [year]: data });
-      }));
+        : [currentYear, currentYear + 1];
+      await Promise.all(visibleYears.map((year) => fetchHolidayYear(year, modules.network)));
+      if (active && started === revision) {
+        // Next year's announcement can also change the currently displayed December.
+        const saved = getCachedHolidayYears();
+        setHolidayYears((current) => Object.keys(current).length === Object.keys(saved).length
+          && Object.entries(saved).every(([year, data]) => current[Number(year)] === data) ? current : saved);
+      }
     };
     const refresh = () => { void load().catch(console.error); };
     let unlisten: (() => void) | undefined;
@@ -506,63 +474,16 @@ function CalendarApp() {
     };
    }, [cursorYear, cursor.getMonth(), view, calendar.showHolidays, needsHolidayData, modules.network, today]);
 
-  useEffect(() => {
-    void getVersion().then(setAppVersion).catch(console.error);
-    let active = true;
-    if (!updatePrefs.autoCheck || !modules.network) return;
-    void syncRuntimePreferences().then(() => updateApi.check(updatePrefs.includeBeta)).then(({ release, currentVersion }) => {
-      if (!useSettingsStore.getState().modules.network) return;
-      if (active) setAppVersion(currentVersion);
-      if (!active || !release || localStorage.getItem(IGNORED_UPDATE_KEY) === release.version) return;
-      setUpdateRelease(release);
-      setUpdateStatus("available");
-    }).catch((error) => console.error("启动时检查更新失败", error));
-    return () => { active = false; };
-  // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
-
   const checkUpdates = async () => {
-    setShowToolbarMenu(false);
-    setInfoPanel(null);
-    if (!useSettingsStore.getState().modules.network) {
-      setUpdateError(t("modules.offline"));
-      setUpdateStatus("error");
-      setShowSettings(true);
-      setSettingsView("update");
-      return;
-    }
     setShowToolbarMenu(false);
     setInfoPanel(null);
     setShowSettings(true);
     setSettingsView("update");
-    setUpdateStatus("checking");
-    setUpdateError("");
-    try {
-      const result = await updateApi.check(updatePrefs.includeBeta);
-      setAppVersion(result.currentVersion);
-      setUpdateRelease(result.release);
-      setUpdateStatus(result.release ? "available" : result.hasRelease ? "current" : "unreleased");
-    } catch (error) {
-      setUpdateStatus("error");
-      setUpdateError(String(error));
-    }
+    await updates.check();
   };
 
   const ignoreUpdate = () => {
-    if (updateRelease) localStorage.setItem(IGNORED_UPDATE_KEY, updateRelease.version);
-    setShowSettings(false);
-  };
-
-  const installUpdate = async () => {
-    if (!updateRelease || updateStatus === "installing" || !modules.network) return;
-    setUpdateStatus("installing");
-    setUpdateError("");
-    try {
-      await updateApi.install(updateRelease.version, updatePrefs.includeBeta);
-    } catch (error) {
-      setUpdateStatus("error");
-      setUpdateError(String(error));
-    }
+    if (updates.ignore()) setShowSettings(false);
   };
 
   const openSettings = () => {
@@ -617,10 +538,17 @@ function CalendarApp() {
   };
 
   useEffect(() => {
+    if (!showToolbarMenu) return;
+    const items = toolbarMenu.current?.querySelectorAll<HTMLButtonElement>("[role='menuitem']");
+    items?.forEach((item, index) => { item.tabIndex = index === 0 ? 0 : -1; });
+    items?.[0]?.focus();
+  }, [showToolbarMenu]);
+
+  useEffect(() => {
     const onEscape = (event: KeyboardEvent) => {
       if (event.key !== "Escape" || event.defaultPrevented || event.isComposing) return;
       event.preventDefault();
-      if (showToolbarMenu) setShowToolbarMenu(false);
+      if (showToolbarMenu) { setShowToolbarMenu(false); toolbarToggle.current?.focus(); }
       else if (showDateJump) setShowDateJump(false);
       else if (showSettings) setShowSettings(false);
       else if (infoPanel) setInfoPanel(null);
@@ -633,28 +561,23 @@ function CalendarApp() {
   useEffect(() => {
     if (!calendar.keyboardShortcut) return;
     const onKey = (event: KeyboardEvent) => {
-    if (showSettings || infoPanel || showDateJump) return;
       const target = event.target as HTMLElement | null;
-      if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "j") {
-        event.preventDefault();
-        openDateJump();
-        return;
-      }
-      if (event.isComposing || event.ctrlKey || event.metaKey || event.altKey || target?.isContentEditable || target?.closest("input, select, textarea, [role='dialog']")) return;
-      if (event.key === " " && target?.closest("button, summary, a")) return;
-      switch (event.key) {
-        case "ArrowLeft": event.preventDefault(); moveMonth(-1); break;
-        case "ArrowRight": event.preventDefault(); moveMonth(1); break;
-        case "ArrowUp": event.preventDefault(); moveYear(-1); break;
-        case "ArrowDown": event.preventDefault(); moveYear(1); break;
-        case " ": event.preventDefault(); selectDate(new Date()); break;
+      const action = calendarKeyAction(event, showSettings || !!infoPanel || showDateJump || showToolbarMenu, target);
+      if (action) event.preventDefault();
+      switch (action) {
+        case "jump": openDateJump(); break;
+        case "previousMonth": moveMonth(-1); break;
+        case "nextMonth": moveMonth(1); break;
+        case "previousYear": moveYear(-1); break;
+        case "nextYear": moveYear(1); break;
+        case "today": selectDate(new Date()); setView("month"); break;
         default: break;
       }
     };
     document.addEventListener("keydown", onKey);
     return () => document.removeEventListener("keydown", onKey);
   // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [calendar.keyboardShortcut, showSettings, infoPanel, showDateJump, selected]);
+  }, [calendar.keyboardShortcut, showSettings, infoPanel, showDateJump, showToolbarMenu, selected]);
 
   const handleCalendarWheel = (event: React.WheelEvent<HTMLElement>) => {
     const target = event.target as HTMLElement;
@@ -690,7 +613,7 @@ function CalendarApp() {
     const listeners = [
       getCurrentWindow().listen<{ view: string; date: string | null }>("detail-settings-requested", ({ payload }) => {
         if (payload.view !== "modules" && payload.view !== "countdown") return;
-        const date = payload.view === "countdown" && payload.date && parseCivilDate(payload.date) ? payload.date : undefined;
+        const date = payload.date && parseCivilDate(payload.date) ? payload.date : undefined;
         setDetailRequest((request) => ({ seq: request.seq + 1, date }));
         setInfoPanel(null);
         setShowToolbarMenu(false);
@@ -758,14 +681,18 @@ function CalendarApp() {
           onOpenAppearance={openAppearance}
           onCheckUpdates={() => void checkUpdates()}
           onIgnoreVersion={ignoreUpdate}
-          onInstallUpdate={() => void installUpdate()}
+          onInstallUpdate={() => void updates.install()}
+          onCancelUpdate={() => void updates.cancel()}
           appVersion={appVersion}
           updateStatus={updateStatus}
           updateRelease={updateRelease}
           updateError={updateError}
+          updateProgress={updateProgress}
+          updateCancelling={updateCancelling}
           initialView={settingsView}
           holidayYears={holidayYears}
-          countdownDate={detailRequest.date}
+          previewDate={detailRequest.date ?? dateKey(selected)}
+          countdownDate={settingsView === "countdown" ? detailRequest.date : undefined}
           nextEvent={nextEventText}
         />
        ) : <><StorageNotice /><CurrentDateTime /><div className="calendar-layout">
@@ -808,7 +735,7 @@ function CalendarApp() {
               className="toolbar-icon"
               aria-label={t("today")}
               title={t("today")}
-              onClick={() => selectDate(new Date())}
+              onClick={() => { selectDate(new Date()); setView("month"); }}
             >
               <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
                 <circle cx="12" cy="12" r="4.2" fill="currentColor" />
@@ -818,9 +745,17 @@ function CalendarApp() {
             </button>
             <button
               className="toolbar-icon toolbar-menu-toggle"
+              ref={toolbarToggle}
               aria-label={t("menu.about")}
               title={t("menu.about")}
-              aria-pressed={showToolbarMenu}
+              aria-haspopup="menu"
+              aria-expanded={showToolbarMenu}
+              aria-controls={showToolbarMenu ? "calendar-toolbar-menu" : undefined}
+              onKeyDown={(event) => {
+                if (!event.nativeEvent.isComposing && (event.key === "ArrowDown" || event.key === "ArrowUp")) {
+                  event.preventDefault(); setShowToolbarMenu(true);
+                }
+              }}
               onClick={() => setShowToolbarMenu((value) => !value)}
             >
               <svg viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
@@ -835,9 +770,20 @@ function CalendarApp() {
                   className="toolbar-menu-overlay"
                   aria-hidden="true"
                   tabIndex={-1}
-                  onClick={() => setShowToolbarMenu(false)}
+                  onClick={() => { setShowToolbarMenu(false); toolbarToggle.current?.focus(); }}
                 />
-                <div className="toolbar-menu" role="menu">
+                <div className="toolbar-menu" id="calendar-toolbar-menu" role="menu" ref={toolbarMenu} onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing) return;
+                  if (event.key === "Escape" || event.key === "Tab") {
+                    if (event.key === "Escape") event.preventDefault();
+                    setShowToolbarMenu(false); toolbarToggle.current?.focus(); return;
+                  }
+                  const items = Array.from(event.currentTarget.querySelectorAll<HTMLButtonElement>("[role='menuitem']:not(:disabled)"));
+                  const index = menuFocusIndex(event.key, items.indexOf(document.activeElement as HTMLButtonElement), items.length);
+                  if (index !== null) {
+                    event.preventDefault(); items.forEach((item, i) => { item.tabIndex = i === index ? 0 : -1; }); items[index].focus();
+                  }
+                }}>
                   {modules.worldClock && <button
                     role="menuitem"
                     className="toolbar-menu-item"
@@ -850,7 +796,7 @@ function CalendarApp() {
                     </svg>
                     <span>{t("menu.worldClock")}</span>
                   </button>}
-                  <button role="menuitem" className="toolbar-menu-item" onClick={() => { setView(view === "month" ? "year" : "month"); setShowToolbarMenu(false); }}>
+                  <button role="menuitem" className="toolbar-menu-item" onClick={() => { setView(view === "month" ? "year" : "month"); setShowToolbarMenu(false); toolbarToggle.current?.focus(); }}>
                     <svg className="toolbar-menu-icon" viewBox="0 0 24 24" aria-hidden="true">
                       {view === "month" ? <>
                         <rect x="3" y="3" width="7" height="7" rx="1.5" />
@@ -947,11 +893,11 @@ function CalendarApp() {
           </div>
         ) : (
           <div className="year-grid" aria-label={`${cursor.getFullYear()} ${t("calendar.yearView")}`}>
-             {Array.from({ length: 12 }, (_, month) => (
+             {yearMonths.map((monthDays, month) => (
               <section className="mini-month" key={month}>
                 <button className="mini-month-title" onClick={() => { setCursor(new Date(cursor.getFullYear(), month, 1)); setView("month"); }}>{new Date(cursor.getFullYear(), month, 1).toLocaleDateString(inChinese ? "zh-CN" : "en-US", { month: "short" })}</button>
                 <div className="mini-weekdays">{weekdayOrder.map((dayIndex) => <span key={dayIndex}>{t(`weekday.${weekdayKeys()[dayIndex]}`)}</span>)}</div>
-                  <div className="mini-month-grid">{buildMonth(cursor.getFullYear(), month, holidayYears, calendar.weekStart, false).map((day) => <button key={day.date.toISOString()} className={`${day.isCurrentMonth ? "" : "muted"} ${day.isToday ? "today" : ""} ${showHolidays && day.isRest ? "holiday-cell" : ""} ${showHolidays && day.isWorkday ? "workday-cell" : ""}`} aria-label={day.date.toLocaleDateString(inChinese ? "zh-CN" : "en-US")} title={`${dateKey(day.date)} ${day.holiday ?? ""} ${day.isRest ? t("calendar.restDay") : day.isWorkday ? t("calendar.workDay") : ""}`} onClick={() => { setView("month"); selectDate(day.date); }}>{day.date.getDate()}</button>)}</div>
+                  <div className="mini-month-grid">{monthDays.map((day) => <button key={day.date.toISOString()} className={`${day.isCurrentMonth ? "" : "muted"} ${day.isToday ? "today" : ""} ${showHolidays && day.isRest ? "holiday-cell" : ""} ${showHolidays && day.isWorkday ? "workday-cell" : ""}`} aria-label={day.date.toLocaleDateString(inChinese ? "zh-CN" : "en-US")} title={`${dateKey(day.date)} ${day.holiday ?? ""} ${day.isRest ? t("calendar.restDay") : day.isWorkday ? t("calendar.workDay") : ""}`} onClick={() => { setView("month"); selectDate(day.date); }}>{day.date.getDate()}</button>)}</div>
               </section>
             ))}
           </div>

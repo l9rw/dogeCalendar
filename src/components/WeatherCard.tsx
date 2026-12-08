@@ -4,7 +4,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { useInfoStore } from "../stores/infoStore";
 import { useSettingsStore } from "../stores/settingsStore";
 import { translator } from "../data/i18n";
-import type { WeatherReport } from "../services/ipc";
+import type { WeatherInvalidation, WeatherReport } from "../services/ipc";
 import { formatTemperature, selectedWeatherForecast, weatherIsStale } from "../services/weatherPresentation";
 
 const ICONS: Record<string, string> = {
@@ -52,6 +52,7 @@ function useWeatherData(enabled: boolean) {
     const load = () => { if (active) void useInfoStore.getState().loadWeather(); };
     const listeners = [
       listen<WeatherReport>("weather-refreshed", ({ payload }) => { if (active) useInfoStore.getState().applyWeather(payload); }),
+      listen<WeatherInvalidation>("weather-invalidated", ({ payload }) => { if (active) useInfoStore.getState().invalidateWeather(payload); }),
       panel.listen(panel.label === "detail" ? "detail-date-changed" : "calendar-opened", load),
       panel.onFocusChanged(load),
     ];

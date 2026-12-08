@@ -3,7 +3,8 @@ import { useInfoStore } from "../stores/infoStore";
 import type { City } from "../services/ipc";
 import { useSettingsStore } from "../stores/settingsStore";
 import { translator } from "../data/i18n";
-import { relativeOffsetMinutes, localizedClockDate, isClockDaytime } from "../services/worldClock";
+import { clockAt, relativeOffsetMinutes, localizedClockDate, isClockDaytime } from "../services/worldClock";
+import { useVisibleClock } from "../hooks/useVisibleDate";
 
 function ClockSky({ daytime }: { daytime: boolean }) {
   return (
@@ -22,7 +23,7 @@ function ClockSky({ daytime }: { daytime: boolean }) {
 export function WorldClockStrip() {
   const language = useSettingsStore((state) => state.language);
   const { t, inChinese } = translator(language);
-  const [localNow, setLocalNow] = useState(() => new Date());
+  const { current: localNow, visible } = useVisibleClock("minute");
   const [error, setError] = useState("");
   const locale = inChinese ? "zh-CN" : "en-US";
   const clocks = useInfoStore((state) => state.clocks);
@@ -40,27 +41,11 @@ export function WorldClockStrip() {
   const [query, setQuery] = useState("");
   const [searchFailed, setSearchFailed] = useState(false);
   const [adding, setAdding] = useState(false);
-  const [hidden, setHidden] = useState(document.hidden);
   const dragIndex = useRef<number | null>(null);
 
   useEffect(() => {
-    void Promise.all([loadUse24Hour(), loadClocks()]).catch((failure) => setError(String(failure)));
-  }, [loadUse24Hour, loadClocks]);
-
-  useEffect(() => {
-    let timer: number | undefined;
-    const update = () => {
-      window.clearTimeout(timer);
-      setHidden(document.hidden);
-      if (document.hidden) return;
-      setLocalNow(new Date());
-      timer = window.setTimeout(update, 60000 - Date.now() % 60000);
-    };
-    update();
-    document.addEventListener("visibilitychange", update);
-    window.addEventListener("focus", update);
-    return () => { window.clearTimeout(timer); document.removeEventListener("visibilitychange", update); window.removeEventListener("focus", update); };
-  }, []);
+    if (visible) void Promise.all([loadUse24Hour(), loadClocks()]).catch((failure) => setError(String(failure)));
+  }, [visible, localNow, loadUse24Hour, loadClocks]);
 
   useEffect(() => {
     if (!pickerOpen) return;
@@ -81,7 +66,7 @@ export function WorldClockStrip() {
     time_12: localNow.toLocaleTimeString(locale, { hour: "2-digit", minute: "2-digit", hour12: true }),
     date: "", offset_label: localTimezone, offset_minutes: -localNow.getTimezoneOffset(),
     is_today: true, is_dst: localClock?.is_dst ?? null,
-  }, ...clocks];
+  }, ...clocks.map((clock) => clockAt(clock, localNow, locale))];
 
   const onDragStart = (index: number) => {
     dragIndex.current = index;
@@ -98,12 +83,15 @@ export function WorldClockStrip() {
   };
   const onDragEnd = () => {
     if (dragIndex.current === null) return;
-    void reorderClocks(useInfoStore.getState().clocks.map((clock) => clock.timezone)).catch((failure) => setError(String(failure)));
+    void reorderClocks(useInfoStore.getState().clocks.map((clock) => clock.timezone)).catch((failure) => {
+      setError(String(failure));
+      void loadClocks().catch(console.error);
+    });
     dragIndex.current = null;
   };
 
   return (
-    <section className="world-clock-strip" aria-label={t("worldTime")} data-paused={hidden}>
+    <section className="world-clock-strip" aria-label={t("worldTime")} data-paused={!visible}>
       <div className="world-clock-header">
         <span className="world-clock-title">{t("worldTime")}</span>
         <button

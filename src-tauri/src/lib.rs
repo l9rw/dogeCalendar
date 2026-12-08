@@ -983,8 +983,12 @@ fn menu_bar_style_set(
     state: tauri::State<'_, AppState>,
     style: MenuBarStyle,
 ) -> Result<(), String> {
+    let previous = state.store.data.lock().map_err(|error| error.to_string())?.menu_bar_style;
     update_menu_bar_icon(&app, style)?;
-    state.store.with(|data| data.menu_bar_style = style);
+    if let Err(error) = state.store.transaction(|data| { data.menu_bar_style = style; Ok(()) }) {
+        let _ = update_menu_bar_icon(&app, previous);
+        return Err(error);
+    }
     Ok(())
 }
 
@@ -1226,13 +1230,15 @@ fn show_update_panel(app: tauri::AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+const PANEL_GAP: f64 = 12.0;
+
 fn appearance_panel_layout(
     main_pos: tauri::LogicalPosition<f64>,
     main_size: tauri::LogicalSize<f64>,
     bounds: (f64, f64, f64, f64),
 ) -> Option<(tauri::LogicalPosition<f64>, tauri::LogicalPosition<f64>, f64)> {
     let (left, top, right, bottom) = bounds;
-    let gap = 12.0;
+    let gap = PANEL_GAP;
     let width = (right - left - main_size.width - gap).clamp(320.0, 380.0);
     let y = main_pos.y.clamp(top, (bottom - main_size.height).max(top));
     let mut main_x = main_pos.x;
@@ -1267,11 +1273,41 @@ fn appearance_panel_layout(
     ))
 }
 
+fn adjacent_panel_layout(
+    main_pos: tauri::LogicalPosition<f64>,
+    main_size: tauri::LogicalSize<f64>,
+    width: f64,
+    bounds: (f64, f64, f64, f64),
+    preview: bool,
+) -> (tauri::LogicalPosition<f64>, tauri::LogicalPosition<f64>) {
+    let (left, top, right, bottom) = bounds;
+    let y = main_pos.y.clamp(top, (bottom - main_size.height).max(top));
+    if preview {
+        // Use opposite work-area edges on narrow screens rather than resizing either UI.
+        let max_x = (right - main_size.width).max(left);
+        let x = main_pos.x.clamp((left + width + PANEL_GAP).min(max_x), max_x);
+        return (
+            tauri::LogicalPosition::new(x, y),
+            tauri::LogicalPosition::new((x - width - PANEL_GAP).max(left), y),
+        );
+    }
+    let x = if main_pos.x - width - PANEL_GAP >= left {
+        main_pos.x - width - PANEL_GAP
+    } else {
+        main_pos.x + main_size.width + PANEL_GAP
+    };
+    (
+        main_pos,
+        tauri::LogicalPosition::new(x.clamp(left, (right - width).max(left)), y),
+    )
+}
+
 #[tauri::command]
 async fn open_aux_panel(
     app: tauri::AppHandle,
     panel: String,
     date: Option<String>,
+    preview: Option<bool>,
 ) -> Result<(), String> {
     let (label, title, mut width) = match panel.as_str() {
         "detail" => ("detail", "日期详情", 350.0),
@@ -1279,7 +1315,11 @@ async fn open_aux_panel(
         "appearance" => ("appearance", "外观", 380.0),
         _ => return Err("未知面板".into()),
     };
+    let preview = label == "detail" && preview == Some(true);
     let main = app.get_webview_window("main").ok_or("日历窗口不可用")?;
+    if preview && !main.is_visible().map_err(|error| error.to_string())? {
+        return Ok(());
+    }
     let scale = main.scale_factor().map_err(|error| error.to_string())?;
     let main_pos = main
         .outer_position()
@@ -1296,7 +1336,7 @@ async fn open_aux_panel(
         .height;
     let (left, top, right, bottom) =
         if let Some(monitor) = main.current_monitor().map_err(|error| error.to_string())? {
-            let (position, size) = if label == "appearance" || cfg!(target_os = "macos") {
+            let (position, size) = if preview || label == "appearance" || cfg!(target_os = "macos") {
                 (monitor.work_area().position, monitor.work_area().size)
             } else {
                 (*monitor.position(), *monitor.size())
@@ -1314,32 +1354,26 @@ async fn open_aux_panel(
                 main_pos.y + main_size.height,
             )
         };
-    let (x, y) = if label == "appearance" {
-        let (preview_pos, panel_pos, panel_width) = appearance_panel_layout(
+    let main_size = tauri::LogicalSize::new(main_size.width, height);
+    let (main_target, panel_pos) = if label == "appearance" {
+        let (main_target, panel_pos, panel_width) = appearance_panel_layout(
             main_pos,
-            tauri::LogicalSize::new(main_size.width, height),
+            main_size,
             (left, top, right, bottom),
         )
         .ok_or("屏幕空间不足，无法并排预览外观")?;
-        if preview_pos != main_pos {
-            main.set_position(preview_pos)
-                .map_err(|error| error.to_string())?;
-        }
         width = panel_width;
-        (panel_pos.x, panel_pos.y)
+        (main_target, panel_pos)
     } else {
-        let x = if main_pos.x - width - 12.0 >= left {
-            main_pos.x - width - 12.0
-        } else {
-            main_pos.x + main_size.width + 12.0
-        }
-        .clamp(left, (right - width).max(left));
-        let y = main_pos.y.clamp(top, (bottom - height).max(top));
-        (x, y)
+        adjacent_panel_layout(main_pos, main_size, width, (left, top, right, bottom), preview)
     };
-    // These panels share one adjacent slot. Appearance is the active editor.
+    if main_target != main_pos {
+        main.set_position(main_target).map_err(|error| error.to_string())?;
+    }
     let other_panels: &[&str] = if label == "appearance" {
         &["detail", "clock"]
+    } else if preview {
+        &["appearance", "clock"]
     } else {
         &["appearance"]
     };
@@ -1353,7 +1387,7 @@ async fn open_aux_panel(
             .set_size(tauri::LogicalSize::new(width, height))
             .map_err(|error| error.to_string())?;
         window
-            .set_position(tauri::LogicalPosition::new(x, y))
+            .set_position(panel_pos)
             .map_err(|error| error.to_string())?;
         if !window.is_visible().map_err(|error| error.to_string())? {
             #[cfg(target_os = "macos")]
@@ -1361,7 +1395,9 @@ async fn open_aux_panel(
             #[cfg(not(target_os = "macos"))]
             {
                 window.show().map_err(|error| error.to_string())?;
-                window.set_focus().map_err(|error| error.to_string())?;
+                // Showing a reused Windows window can activate it; keep the editor key.
+                let focus_target = if preview { &main } else { &window };
+                focus_target.set_focus().map_err(|error| error.to_string())?;
             }
         } else if label == "appearance" {
             #[cfg(target_os = "macos")]
@@ -1376,6 +1412,7 @@ async fn open_aux_panel(
                     .map_err(|error| error.to_string())?;
             }
         }
+        let _ = app.emit_to(label, "panel-opened", ());
         return Ok(());
     }
     let url = if label == "detail" {
@@ -1386,7 +1423,7 @@ async fn open_aux_panel(
     let window = WebviewWindowBuilder::new(&app, label, WebviewUrl::App(url.into()))
         .title(title)
         .inner_size(width, height)
-        .position(x, y)
+        .position(panel_pos.x, panel_pos.y)
         .resizable(false)
         .decorations(false)
         .transparent(true)
@@ -1395,16 +1432,21 @@ async fn open_aux_panel(
         .skip_taskbar(true)
         .accept_first_mouse(true)
         .visible(!cfg!(target_os = "macos"))
-        .focused(!cfg!(target_os = "macos") || label != "detail")
+        .focused(!preview && (!cfg!(target_os = "macos") || label != "detail"))
         .build()
         .map_err(|error| error.to_string())?;
     #[cfg(target_os = "macos")]
     {
-        show_macos_aux_panel(window, true).await
+        show_macos_aux_panel(window, true).await?;
+        let _ = app.emit_to(label, "panel-opened", ());
+        Ok(())
     }
     #[cfg(not(target_os = "macos"))]
     {
-        window.set_focus().map_err(|error| error.to_string())?;
+        if !preview {
+            window.set_focus().map_err(|error| error.to_string())?;
+        }
+        let _ = app.emit_to(label, "panel-opened", ());
         Ok(())
     }
 }
@@ -1474,16 +1516,18 @@ fn open_detail_settings(
         _ => return Err("Invalid settings destination".into()),
     }
     let main = app.get_webview_window("main").ok_or("Calendar window unavailable")?;
-    // Keep the main panel in place. Focus it before hiding detail so the blur handler
-    // never sees both windows unfocused and hides the calendar during this handoff.
+    // Focus the editor first. Layout changes preview in the same detail window;
+    // only the countdown form takes over without a preview.
     main.set_focus().map_err(|error| error.to_string())?;
     app.emit_to(
         "main",
         "detail-settings-requested",
         serde_json::json!({ "view": view, "date": date }),
     ).map_err(|error| error.to_string())?;
-    if let Some(detail) = app.get_webview_window("detail") {
-        detail.hide().map_err(|error| error.to_string())?;
+    if view == "countdown" {
+        if let Some(detail) = app.get_webview_window("detail") {
+            detail.hide().map_err(|error| error.to_string())?;
+        }
     }
     Ok(())
 }
@@ -1494,7 +1538,7 @@ fn close_aux_panel(app: tauri::AppHandle, panel: String) -> Result<(), String> {
         return Err("未知面板".into());
     }
     if let Some(window) = app.get_webview_window(&panel) {
-        if panel == "appearance" {
+        if panel == "appearance" || window.is_focused().unwrap_or(false) {
             if let Some(main) = app.get_webview_window("main") {
                 if main.is_visible().map_err(|error| error.to_string())? {
                     main.set_focus().map_err(|error| error.to_string())?;
@@ -1609,6 +1653,7 @@ pub fn run() {
             show_update_panel,
             commands::update::check_for_updates,
             commands::update::install_update,
+            commands::update::cancel_update,
             commands::autostart::autostart_get,
             commands::autostart::autostart_set,
             commands::runtime::runtime_preferences_get,
@@ -1660,6 +1705,7 @@ pub fn run() {
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("calendar-desktop"));
             app.manage(AppState::new(dir));
+            app.manage(commands::update::UpdateRuntime::default());
             let countdown_store = app.state::<AppState>().store.clone();
             commands::countdown::start_scheduler(app.handle().clone(), countdown_store);
 
@@ -1869,8 +1915,8 @@ pub fn run() {
                     api.prevent_close();
                     if window.label() == "main" {
                         hide_main_panel(window.app_handle());
-                    } else if window.label() == "appearance" {
-                        let _ = close_aux_panel(window.app_handle().clone(), "appearance".into());
+                    } else if matches!(window.label(), "appearance" | "detail" | "clock") {
+                        let _ = close_aux_panel(window.app_handle().clone(), window.label().into());
                     } else {
                         let _ = window.hide();
                     }
@@ -1981,9 +2027,46 @@ pub fn run() {
 }
 
 #[cfg(test)]
-mod appearance_tests {
-    use super::{appearance_panel_layout, PANEL_LABELS};
+mod panel_layout_tests {
+    use super::{adjacent_panel_layout, appearance_panel_layout, PANEL_LABELS};
     use tauri::{LogicalPosition, LogicalSize};
+
+    #[test]
+    fn detail_preview_stays_left_without_moving_an_already_fitting_editor() {
+        let editor = LogicalPosition::new(1492.0, 526.0);
+        let size = LogicalSize::new(420.0, 510.0);
+        let bounds = (0.0, 0.0, 1920.0, 1040.0);
+        assert_eq!(
+            adjacent_panel_layout(editor, size, 350.0, bounds, true),
+            (editor, LogicalPosition::new(1130.0, 526.0)),
+        );
+    }
+
+    #[test]
+    fn only_preview_shifts_the_editor_on_a_left_edge_monitor() {
+        let editor = LogicalPosition::new(-1912.0, -100.0);
+        let size = LogicalSize::new(420.0, 510.0);
+        let bounds = (-1920.0, -200.0, -1000.0, 840.0);
+        assert_eq!(
+            adjacent_panel_layout(editor, size, 350.0, bounds, true),
+            (LogicalPosition::new(-1558.0, -100.0), LogicalPosition::new(-1920.0, -100.0)),
+        );
+        assert_eq!(
+            adjacent_panel_layout(editor, size, 350.0, bounds, false),
+            (editor, LogicalPosition::new(-1480.0, -100.0)),
+        );
+    }
+
+    #[test]
+    fn narrow_work_areas_reduce_the_gap_before_overlapping_the_detail_preview() {
+        let editor = LogicalPosition::new(50.0, 135.0);
+        for (width, editor_x) in [(775.0, 355.0), (600.0, 180.0)] {
+            assert_eq!(
+                adjacent_panel_layout(editor, LogicalSize::new(420.0, 510.0), 350.0, (0.0, 40.0, width, 640.0), true),
+                (LogicalPosition::new(editor_x, 130.0), LogicalPosition::new(0.0, 130.0)),
+            );
+        }
+    }
 
     #[test]
     fn appearance_opens_beside_the_preview_and_uses_the_work_area() {

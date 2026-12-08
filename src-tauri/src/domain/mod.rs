@@ -33,6 +33,8 @@ pub struct StoredLocation {
     pub longitude: f64,
     pub label: String,
     pub source: String,
+    #[serde(default)]
+    pub fetched_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -66,6 +68,15 @@ pub struct WeatherReport {
     pub data: CachedWeather,
     pub from_cache: bool,
     pub stale: bool,
+    pub generation: u64,
+    pub language: String,
+    pub location: Option<StoredLocation>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct WeatherInvalidation {
+    pub generation: u64,
+    pub location: Option<StoredLocation>,
 }
 
 #[cfg(target_os = "macos")]
@@ -83,7 +94,8 @@ pub struct StoreData {
     // Vec/Option fields use `#[serde(default)]` so an empty `{}` store file
     // deserializes instead of falling back to the derived Default (which would
     // also reset the boolean prefs below to false).
-    #[serde(default)]
+    // Only a missing field gets defaults; [] is an intentional empty list.
+    #[serde(default = "crate::services::world_time::default_clocks")]
     pub world_clocks: Vec<WorldClockConfig>,
     #[serde(default = "default_true")]
     pub use_24_hour: bool,
@@ -95,6 +107,12 @@ pub struct StoreData {
     pub weather_failures: u32,
     #[serde(default)]
     pub last_weather_attempt: Option<i64>,
+    #[serde(default)]
+    pub weather_language: String,
+    #[serde(default)]
+    pub location_failures: u32,
+    #[serde(default)]
+    pub last_location_attempt: Option<i64>,
     #[cfg(target_os = "macos")]
     #[serde(default)]
     pub menu_bar_style: MenuBarStyle,
@@ -203,12 +221,15 @@ impl Default for NotificationConfig {
 impl Default for StoreData {
     fn default() -> Self {
         StoreData {
-            world_clocks: Vec::new(),
+            world_clocks: crate::services::world_time::default_clocks(),
             use_24_hour: true,
             location: None,
             weather: None,
             weather_failures: 0,
             last_weather_attempt: None,
+            weather_language: String::new(),
+            location_failures: 0,
+            last_location_attempt: None,
             #[cfg(target_os = "macos")]
             menu_bar_style: MenuBarStyle::Calendar,
             weather_enabled: true,
@@ -276,7 +297,10 @@ mod common_tests {
         // First-run / corrupt-file recovery path relies on `{}` deserializing
         // (world_clocks default) with all governance flags enabled.
         let data: StoreData = serde_json::from_str("{}").unwrap();
-        assert!(data.world_clocks.is_empty());
+        assert_eq!(
+            data.world_clocks.len(),
+            crate::services::world_time::default_clocks().len()
+        );
         assert!(data.use_24_hour);
         assert!(data.weather_enabled, "weather_enabled must default to true");
         assert!(data.network_enabled, "network_enabled must default to true");
@@ -295,6 +319,15 @@ mod common_tests {
     #[test]
     fn default_impl_matches_serde_enabled_defaults() {
         let data = StoreData::default();
+        assert_eq!(
+            data.world_clocks.len(),
+            crate::services::world_time::default_clocks().len()
+        );
+        let empty: StoreData = serde_json::from_str(r#"{"world_clocks":[]}"#).unwrap();
+        assert!(
+            empty.world_clocks.is_empty(),
+            "explicit empty is not a missing field"
+        );
         assert!(data.weather_enabled);
         assert!(data.network_enabled);
         assert!(data.use_24_hour);

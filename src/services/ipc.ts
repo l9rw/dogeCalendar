@@ -24,6 +24,7 @@ export type StoredLocation = {
   longitude: number;
   label: string;
   source: string;
+  fetched_at?: number | null;
 };
 
 export type LocationCandidate = {
@@ -61,6 +62,14 @@ export type WeatherReport = {
   data: CachedWeather;
   from_cache: boolean;
   stale: boolean;
+  generation: number;
+  language: string;
+  location: StoredLocation | null;
+};
+
+export type WeatherInvalidation = {
+  generation: number;
+  location: StoredLocation | null;
 };
 
 export type UpdateCheck = {
@@ -77,6 +86,13 @@ export type UpdateStatus =
   | "available"
   | "installing"
   | "error";
+
+export type UpdateProgress = {
+  version: string;
+  phase: "checking" | "downloading" | "installing";
+  downloaded: number;
+  total: number | null;
+};
 
 export const worldTimeApi = {
   listCities: () => invoke<City[]>("world_time_list_cities"),
@@ -104,7 +120,7 @@ export const locationApi = {
 };
 
 export const weatherApi = {
-  get: (language?: string) => invoke<WeatherReport>("weather_get", { language }),
+  get: (language?: string, force = false) => invoke<WeatherReport>("weather_get", { language, force }),
   clearCache: () => invoke<void>("weather_clear_cache"),
 };
 
@@ -118,4 +134,5 @@ export const updateApi = {
     invoke<UpdateCheck>("check_for_updates", { includeBeta }),
   install: (version: string, includeBeta: boolean) =>
     invoke<void>("install_update", { version, includeBeta }),
+  cancel: () => invoke<void>("cancel_update"),
 };

@@ -3,59 +3,21 @@ use tauri::State;
 
 use crate::domain::StoredLocation;
 use crate::services::location;
+use crate::services::weather::WeatherRuntime;
 use crate::state::AppState;
 
 #[tauri::command]
-pub async fn location_get(state: State<'_, AppState>) -> Result<Option<StoredLocation>, String> {
-    let manual = {
-        let data = state.store.data.lock().expect("store mutex poisoned");
-        data.location.clone()
-    };
-    if manual.is_some() {
-        return Ok(manual);
-    }
-    // IP geolocation requires network; the weather module owns that lookup, so a
-    // disabled weather or network flag blocks IP resolution. Returning None keeps
-    // the local clock and manual location flow working without any request.
-    if !state.weather_enabled() || !state.network_enabled() {
-        return Ok(None);
-    }
-    let generation = state.weather_task.generation();
-    let cancel = state.weather_task.cancel_notify();
-    let resolved = tokio::select! {
-        result = location::resolve_location(&state.http, None) => result,
-        _ = cancel.notified() => return Ok(None),
-    };
-    if generation != state.weather_task.generation()
-        || !state.weather_enabled()
-        || !state.network_enabled()
-    {
-        return Ok(state
-            .store
-            .data
-            .lock()
-            .map_err(|error| error.to_string())?
-            .location
-            .clone());
-    }
-    match resolved {
-        Ok(resolved) => state.store.transaction(|data| {
-            if generation == state.weather_task.generation()
-                && state.network_enabled()
-                && state.weather_enabled()
-                && data.location.is_none()
-            {
-                data.location = Some(resolved);
-            }
-            Ok(data.location.clone())
-        }),
-        Err(err) => Err(err),
-    }
+pub async fn location_get(
+    state: State<'_, AppState>,
+    app: tauri::AppHandle,
+) -> Result<Option<StoredLocation>, String> {
+    WeatherRuntime::new(&state, app).location().await
 }
 
 #[tauri::command]
 pub fn location_set_manual(
     state: State<'_, AppState>,
+    app: tauri::AppHandle,
     latitude: f64,
     longitude: f64,
     label: String,
@@ -68,28 +30,26 @@ pub fn location_set_manual(
     {
         return Err("Invalid location coordinates or label".into());
     }
-    // A new manual location supersedes any in-flight refresh for the old
-    // coordinates; cancel it so a late result cannot overwrite this selection.
-    state.weather_task.cancel();
     let location = location::manual(latitude, longitude, label);
-    state.store.transaction(|data| {
+    WeatherRuntime::new(&state, app).mutate(|data| {
         data.location = Some(location.clone());
         data.weather = None;
         data.weather_failures = 0;
         data.last_weather_attempt = None;
+        data.weather_language.clear();
         Ok(())
     })?;
     Ok(location)
 }
 
 #[tauri::command]
-pub fn location_clear(state: State<'_, AppState>) -> Result<(), String> {
-    state.weather_task.cancel();
-    state.store.transaction(|data| {
+pub fn location_clear(state: State<'_, AppState>, app: tauri::AppHandle) -> Result<(), String> {
+    WeatherRuntime::new(&state, app).mutate(|data| {
         data.location = None;
         data.weather = None;
         data.weather_failures = 0;
         data.last_weather_attempt = None;
+        data.weather_language.clear();
         Ok(())
     })
 }
@@ -129,6 +89,15 @@ pub async fn location_search(
     };
     let cancel = state.weather_task.cancel_notify();
     let generation = state.weather_task.generation();
+    let notified = cancel.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+    if generation != state.weather_task.generation()
+        || !state.network_enabled()
+        || !state.weather_enabled()
+    {
+        return Err("Location search cancelled".into());
+    }
     let request = async {
         state
             .http
@@ -149,8 +118,9 @@ pub async fn location_search(
             .map_err(|error| error.to_string())
     };
     let response = tokio::select! {
+        biased;
+        _ = &mut notified => return Err("Location search cancelled".into()),
         result = request => result?,
-        _ = cancel.notified() => return Err("Location search cancelled".into()),
     };
     if generation != state.weather_task.generation()
         || !state.network_enabled()

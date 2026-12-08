@@ -82,11 +82,20 @@ fn parse(text: &str) -> Result<StoredLocation, String> {
         .filter(|s| !s.trim().is_empty())
         .unwrap_or_else(|| "当前位置".to_string());
 
+    if !latitude.is_finite()
+        || !longitude.is_finite()
+        || latitude.abs() > 90.0
+        || longitude.abs() > 180.0
+    {
+        return Err("Invalid IP location coordinates".into());
+    }
+
     Ok(StoredLocation {
         latitude,
         longitude,
         label,
         source: "ip".to_string(),
+        fetched_at: Some(chrono::Utc::now().timestamp()),
     })
 }
 
@@ -101,8 +110,5 @@ pub async fn resolve(client: &reqwest::Client) -> Result<StoredLocation, String>
             Err(err) => errors.push(err),
         }
     }
-    Err(format!(
-        "所有定位服务均失败:\n{}",
-        errors.join("\n")
-    ))
+    Err(format!("所有定位服务均失败:\n{}", errors.join("\n")))
 }
