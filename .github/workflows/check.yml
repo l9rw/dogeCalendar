@@ -29,6 +29,9 @@ jobs:
       - name: Install frontend dependencies
         run: npm ci
 
+      - name: Verify generated lunar recurrence table
+        run: node scripts/generate-recurrence-lunar.mjs --check
+
       - name: Run service tests across timezones
         # Node's Intl respects the TZ env var on every platform (full ICU in
         # Node 22). Running the pure-logic service tests under UTC, Shanghai
