@@ -38,6 +38,7 @@ import { promisify } from "node:util";
 import { platform } from "node:os";
 import { pathToFileURL } from "node:url";
 import { resolve } from "node:path";
+import { performance } from "node:perf_hooks";
 
 const execFileAsync = promisify(execFile);
 
@@ -57,6 +58,8 @@ const LIMITATIONS = [
   "Cold-start and wake-from-sleep latency are not measured; sampling begins only after the target pid is already alive.",
   "Network and disk I/O are not measured.",
   "CPU is reported as percent of a single logical core summed across the tree (100 = one core); it is derived from per-pid cumulative CPU-time deltas over the intersection of two consecutive samples, so the first sample has no CPU value.",
+  "Elapsed times use a monotonic clock. Each snapshot is assigned the midpoint of its query start/end; OS process queries are not atomic and individual counters may be read anywhere within that span. Query duration is recorded, but midpoint timing cannot remove query latency or cross-process skew. The final query may start at the requested window boundary and finish after it; actual CPU coverage is the interval between snapshot midpoints.",
+  "summary.cpuPercent.mean is elapsed-weighted (total observed core-seconds / valid CPU interval seconds), not an unweighted average of interval percentages; arithmeticMean retains that diagnostic. RSS and tree-size means remain sample averages.",
   "The process tree is recomputed each sample. Short-lived children that start and exit between two samples are missed entirely; a child that exits between samples is dropped from that interval's CPU delta rather than subtracted from the parent.",
   "PIDs can be reused by the OS between samples. Per-pid CPU deltas are clamped to non-negative to mitigate misattribution, but reuse can still attribute resources to the wrong process. Pids joining mid-run contribute zero on their first interval (no historical CPU is credited).",
   "Values reflect host scheduling and sampling granularity, not deterministic app performance.",
@@ -128,6 +131,7 @@ function printHelp(stream) {
       "  --interval <ms>        Time between samples in milliseconds.",
       `                         Default: ${DEFAULT_INTERVAL_MS}. Min: ${MIN_INTERVAL_MS}.`,
       "                         Must be <= duration.",
+      `                         Configurations requiring more than ${MAX_SAMPLES} samples are rejected.`,
       "  -h, --help             Show this help.",
       "",
       "Output: a single JSON document on stdout (diagnostics go to stderr).",
@@ -148,14 +152,14 @@ export function validateArgs(raw) {
     errors.push("--pid is required");
   } else {
     const n = Number(raw.pid);
-    if (raw.pid === undefined || !Number.isInteger(n) || n <= 0) {
+    if (raw.pid === undefined || !Number.isSafeInteger(n) || n <= 0) {
       errors.push(`--pid must be a positive integer (got "${raw.pid}")`);
     }
   }
   let duration = DEFAULT_DURATION_MS;
   if (raw.durationProvided) {
     const n = Number(raw.duration);
-    if (raw.duration === undefined || !Number.isFinite(n) || n <= 0) {
+    if (raw.duration === undefined || !Number.isSafeInteger(Math.round(n)) || Math.round(n) <= 0) {
       errors.push(`--duration must be a positive number of ms (got "${raw.duration}")`);
     } else {
       duration = Math.round(n);
@@ -164,7 +168,7 @@ export function validateArgs(raw) {
   let interval = DEFAULT_INTERVAL_MS;
   if (raw.intervalProvided) {
     const n = Number(raw.interval);
-    if (raw.interval === undefined || !Number.isFinite(n) || n <= 0) {
+    if (raw.interval === undefined || !Number.isSafeInteger(Math.round(n)) || Math.round(n) <= 0) {
       errors.push(`--interval must be a positive number of ms (got "${raw.interval}")`);
     } else {
       interval = Math.round(n);
@@ -188,7 +192,11 @@ export function validateArgs(raw) {
     };
   }
   const pid = Number(raw.pid);
-  const maxSamples = Math.min(MAX_SAMPLES, Math.floor(duration / interval) + 1);
+  // Include the baseline and a final partial interval when duration is not divisible.
+  const maxSamples = Math.ceil(duration / interval) + 1;
+  if (maxSamples > MAX_SAMPLES) {
+    return { ok: false, errors: [`Configuration requires ${maxSamples} samples; maximum is ${MAX_SAMPLES}. Increase --interval or reduce --duration.`] };
+  }
   return { ok: true, pid, duration, interval, maxSamples };
 }
 
@@ -238,22 +246,26 @@ export function windowsTicksToSeconds(ticks) {
 // Given a flat list of {pid, ppid, ...} processes and a root pid, return the
 // set of pids in the subtree rooted at pid (inclusive). Robust to cycles.
 export function buildProcessTree(processes, rootPid) {
-  const byPid = new Map();
+  const byPid = new Set();
+  const byParent = new Map();
   for (const p of processes) {
-    if (p && Number.isFinite(Number(p.pid))) byPid.set(Number(p.pid), p);
+    if (!p || !Number.isFinite(Number(p.pid))) continue;
+    const pid = Number(p.pid);
+    const ppid = Number(p.ppid);
+    byPid.add(pid);
+    if (!byParent.has(ppid)) byParent.set(ppid, []);
+    byParent.get(ppid).push(pid);
   }
   const result = new Set();
   if (!byPid.has(rootPid)) return result;
   const queue = [rootPid];
-  const seen = new Set();
-  while (queue.length > 0) {
-    const cur = queue.shift();
-    if (seen.has(cur)) continue;
-    seen.add(cur);
-    result.add(cur);
-    for (const p of processes) {
-      if (Number(p.ppid) === cur && !seen.has(Number(p.pid))) {
-        queue.push(Number(p.pid));
+  result.add(rootPid);
+  for (let index = 0; index < queue.length; index++) {
+    const cur = queue[index];
+    for (const child of byParent.get(cur) ?? []) {
+      if (!result.has(child)) {
+        result.add(child);
+        queue.push(child);
       }
     }
   }
@@ -287,7 +299,7 @@ export function summarize(values) {
 // deltas over the *intersection* of two consecutive samples.
 //
 //   prev, cur: Map<pid, cumulativeCpuSeconds>
-//   dtSeconds: wall time between the two samples
+//   dtSeconds: monotonic elapsed time between snapshot midpoints
 //
 // A pid present only in `cur` (joined this interval) contributes zero: its
 // historical CPU accumulated before joining is intentionally not credited.
@@ -310,6 +322,22 @@ export function computeTreeCpuDelta(prevMap, curMap, dtSeconds) {
     if (d > 0) sum += d; // clamp negative (PID reuse / jitter)
   }
   return (sum / dtSeconds) * 100;
+}
+
+export function summarizeCpu(samples) {
+  const stats = summarize(samples.map((sample) => sample.cpuPercent));
+  let cpuSeconds = 0;
+  let cpuElapsedMs = 0;
+  for (const sample of samples) {
+    if (!Number.isFinite(sample.cpuPercent) || !Number.isFinite(sample.intervalMs) || sample.intervalMs <= 0) continue;
+    cpuSeconds += sample.cpuPercent / 100 * sample.intervalMs / 1000;
+    cpuElapsedMs += sample.intervalMs;
+  }
+  return {
+    cpuPercent: { ...stats, mean: cpuElapsedMs > 0 ? cpuSeconds / (cpuElapsedMs / 1000) * 100 : null, arithmeticMean: stats.mean },
+    cpuSeconds,
+    cpuElapsedMs,
+  };
 }
 
 // ---- Platform samplers -----------------------------------------------------
@@ -405,73 +433,66 @@ async function sampleOnce(rootPid) {
 
 // ---- Sampling loop ---------------------------------------------------------
 
-function sleep(ms) {
-  return new Promise((resolve) => setTimeout(resolve, ms));
+async function sleep(ms) {
+  const deadline = performance.now() + ms;
+  let remaining = ms;
+  // Node clamps timers above its signed 32-bit limit to 1ms.
+  while (remaining > 0) {
+    await new Promise((resolve) => setTimeout(resolve, Math.min(remaining, 2_147_483_647)));
+    remaining = deadline - performance.now();
+  }
 }
 
-async function sampleLoop({ pid, duration, interval, maxSamples }) {
+export async function sampleLoop(
+  { pid, duration, interval, maxSamples },
+  { sample = sampleOnce, now = () => performance.now(), wait = sleep } = {},
+) {
   const samples = [];
-  const start = Date.now();
+  const start = now();
   let prevMap = null;
   let prevT = null;
+  let firstT = null;
   let targetExited = false;
   let lastError = null;
 
-  const t0 = Date.now();
-  let first;
-  try {
-    first = await sampleOnce(pid);
-  } catch (e) {
-    lastError = e.message;
-    return { samples, targetExited: false, error: lastError };
-  }
-  if (!first.alive) {
-    targetExited = true;
-    return { samples, targetExited, error: null };
-  }
-  prevMap = first.cpuMap;
-  prevT = t0;
-  samples.push({
-    t: 0,
-    pid,
-    treeSize: first.treeSize,
-    rssBytes: first.rssBytes,
-    cpuPercent: null,
-    members: first.members,
-  });
-
   while (samples.length < maxSamples) {
-    const now = Date.now();
-    const elapsed = now - start;
-    if (elapsed >= duration) break;
-    const nextDue = (samples.length - 1) * interval;
-    const wait = Math.max(0, nextDue - elapsed + interval);
-    await sleep(wait);
-
-    const tNow = Date.now();
+    if (samples.length > 0) {
+      const elapsed = now() - start;
+      if (elapsed >= duration) break;
+      const nextDue = Math.min(samples.length * interval, duration);
+      await wait(Math.max(0, nextDue - elapsed));
+    }
+    const queryStart = now();
     let s;
     try {
-      s = await sampleOnce(pid);
+      s = await sample(pid);
     } catch (e) {
       lastError = e.message;
       break;
     }
+    const queryEnd = now();
+    const snapshotT = queryStart + (queryEnd - queryStart) / 2;
     if (!s.alive) {
       targetExited = true;
       break;
     }
-    const dt = (tNow - prevT) / 1000;
-    const cpuPercent = computeTreeCpuDelta(prevMap, s.cpuMap, dt);
+    firstT ??= snapshotT;
+    const intervalMs = prevT === null ? null : snapshotT - prevT;
+    const cpuPercent = computeTreeCpuDelta(prevMap, s.cpuMap, intervalMs === null ? 0 : intervalMs / 1000);
     samples.push({
-      t: tNow - t0,
+      t: snapshotT - firstT,
       pid,
       treeSize: s.treeSize,
       rssBytes: s.rssBytes,
       cpuPercent,
+      intervalMs,
+      queryStartMs: queryStart - start,
+      queryEndMs: queryEnd - start,
+      queryDurationMs: queryEnd - queryStart,
       members: s.members,
     });
     prevMap = s.cpuMap;
-    prevT = tNow;
+    prevT = snapshotT;
   }
 
   return { samples, targetExited, error: lastError };
@@ -517,7 +538,7 @@ async function main() {
   }
 
   const rssValues = samples.map((s) => s.rssBytes);
-  const cpuValues = samples.map((s) => s.cpuPercent);
+  const cpuSummary = summarizeCpu(samples);
   const treeSizes = samples.map((s) => s.treeSize);
 
   const document = {
@@ -536,8 +557,10 @@ async function main() {
     samples,
     summary: {
       sampleCount: samples.length,
+      elapsedMs: samples.at(-1).t,
+      queryDurationMs: summarize(samples.map((s) => s.queryDurationMs)),
       rssBytes: summarize(rssValues),
-      cpuPercent: summarize(cpuValues),
+      ...cpuSummary,
       treeSize: summarize(treeSizes),
     },
   };

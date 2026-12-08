@@ -7,6 +7,8 @@ import {
   summarize,
   validateArgs,
   computeTreeCpuDelta,
+  sampleLoop,
+  summarizeCpu,
 } from "./measure-runtime.mjs";
 
 test("parsePsCpuTime handles common ps time formats", () => {
@@ -47,6 +49,16 @@ test("buildProcessTree walks descendants and tolerates cycles", () => {
   ];
   const t = buildProcessTree(cyclic, 1);
   assert.deepEqual([...t].sort((a, b) => a - b), [1, 2]);
+});
+
+test("buildProcessTree indexes parents once rather than rescanning each descendant", () => {
+  let reads = 0;
+  const processes = Array.from({ length: 2000 }, (_, index) => ({
+    pid: index + 1,
+    get ppid() { reads++; return index; },
+  }));
+  assert.equal(buildProcessTree(processes, 1).size, 2000);
+  assert.equal(reads, processes.length);
 });
 
 test("summarize reduces numeric series, ignoring non-numbers", () => {
@@ -172,4 +184,146 @@ test("validateArgs: valid args compute maxSamples", () => {
   const one = validateArgs(mk({ pid: "1", pidProvided: true, duration: 1000, durationProvided: true, interval: 1000, intervalProvided: true }));
   assert.ok(one.ok);
   assert.equal(one.maxSamples, 2);
+});
+
+test("validateArgs: long windows are rejected instead of silently capped", () => {
+  const args = mk({ pid: "42", pidProvided: true, durationProvided: true, intervalProvided: true, interval: 1000 });
+  const boundary = validateArgs({ ...args, duration: 9_999_000 });
+  assert.equal(boundary.ok, true);
+  assert.equal(boundary.maxSamples, 10000);
+  const over = validateArgs({ ...args, duration: 10_000_000 });
+  assert.equal(over.ok, false);
+  assert.match(over.errors.join(" "), /10001 samples; maximum is 10000/);
+  assert.equal(validateArgs({ ...args, duration: 86_400_000 }).ok, false);
+  const day = validateArgs({ ...args, duration: 86_400_000, interval: 60_000 });
+  assert.equal(day.ok, true);
+  assert.equal(day.duration, 86_400_000);
+  assert.equal(day.maxSamples, 1441);
+  assert.equal(validateArgs({ ...args, duration: Number.MAX_SAFE_INTEGER + 1 }).ok, false);
+  assert.equal(validateArgs({ ...args, duration: 0.1 }).ok, false);
+});
+
+test("validateArgs: partial final intervals count toward the sample limit", () => {
+  const args = mk({ pid: "42", pidProvided: true, durationProvided: true, intervalProvided: true, interval: 1000 });
+  assert.equal(validateArgs({ ...args, duration: 2500 }).maxSamples, 4);
+  assert.equal(validateArgs({ ...args, duration: 9_999_001 }).ok, false);
+});
+
+function virtualSampler({ costs = [], cpu = [], states = [] } = {}) {
+  let time = 0;
+  let calls = 0;
+  const waits = [];
+  return {
+    waits,
+    get calls() { return calls; },
+    deps: {
+      now: () => time,
+      wait: async (ms) => { waits.push(ms); time += ms; },
+      sample: async (pid) => {
+        const index = calls++;
+        time += costs[index] ?? 0;
+        if (states[index] instanceof Error) throw states[index];
+        const alive = states[index] !== false;
+        return { alive, treeSize: alive ? 1 : 0, rssBytes: alive ? 1024 : 0,
+          cpuMap: new Map(alive ? [[pid, cpu[index] ?? index]] : []),
+          members: alive ? [{ pid, rssBytes: 1024 }] : [] };
+      },
+    },
+  };
+}
+
+test("sampleLoop uses query midpoints and elapsed-weighted CPU for variable intervals", async () => {
+  const fake = virtualSampler({ costs: [100, 500, 100], cpu: [10, 11.2, 11.6] });
+  const result = await sampleLoop({ pid: 42, duration: 2000, interval: 1000, maxSamples: 3 }, fake.deps);
+  assert.equal(result.error, null);
+  assert.equal(result.targetExited, false);
+  assert.equal(result.samples.length, 3);
+  assert.deepEqual(result.samples.map((s) => s.t), [0, 1200, 2000]);
+  assert.deepEqual(result.samples.map((s) => s.intervalMs), [null, 1200, 800]);
+  assert.deepEqual(result.samples.map((s) => s.queryStartMs), [0, 1000, 2000]);
+  assert.deepEqual(result.samples.map((s) => s.queryEndMs), [100, 1500, 2100]);
+  assert.deepEqual(result.samples.map((s) => s.queryDurationMs), [100, 500, 100]);
+  assert.deepEqual(fake.waits, [900, 500]);
+  const summary = summarizeCpu(result.samples);
+  assert.ok(Math.abs(summary.cpuSeconds - 1.6) < 1e-10);
+  assert.equal(summary.cpuElapsedMs, 2000);
+  assert.ok(Math.abs(summary.cpuPercent.mean - 80) < 1e-10);
+  assert.ok(Math.abs(summary.cpuPercent.arithmeticMean - 75) < 1e-10);
+  // Preserve all existing summary keys for consumers of schema /1.
+  assert.equal(summary.cpuPercent.count, 2);
+  for (const key of ["min", "max", "mean", "last"]) assert.equal(typeof summary.cpuPercent[key], "number");
+});
+
+test("sampleLoop ignores forward and backward system-clock jumps", async (t) => {
+  const run = async (jump) => {
+    let wall = 1_000_000;
+    t.mock.method(Date, "now", () => wall);
+    const fake = virtualSampler();
+    const sample = fake.deps.sample;
+    const result = await sampleLoop({ pid: 42, duration: 2000, interval: 1000, maxSamples: 3 }, {
+      ...fake.deps,
+      sample: async (pid) => { wall += jump; return sample(pid); },
+    });
+    t.mock.restoreAll();
+    return result;
+  };
+  const normal = await run(0);
+  assert.deepEqual(await run(-86_400_000), normal);
+  assert.deepEqual(await run(86_400_000), normal);
+  assert.deepEqual(normal.samples.map((s) => s.cpuPercent), [null, 100, 100]);
+});
+
+test("sampleLoop default clock never consults Date.now", async (t) => {
+  t.mock.method(Date, "now", () => { throw new Error("wall clock must not time samples"); });
+  const fake = virtualSampler();
+  const result = await sampleLoop({ pid: 42, duration: 1000, interval: 1000, maxSamples: 2 }, {
+    sample: fake.deps.sample,
+    wait: async () => {},
+  });
+  assert.equal(result.samples.length, 2);
+  assert.equal(result.error, null);
+  assert.ok(result.samples[1].intervalMs > 0);
+  assert.ok(Number.isFinite(result.samples[1].cpuPercent));
+});
+
+test("sampleLoop preserves a day-long configured window with virtual sampling", async () => {
+  const cfg = validateArgs(mk({ pid: "42", pidProvided: true, duration: 86_400_000,
+    durationProvided: true, interval: 60_000, intervalProvided: true }));
+  assert.equal(cfg.ok, true);
+  const fake = virtualSampler();
+  const result = await sampleLoop(cfg, fake.deps);
+  assert.equal(result.samples.length, 1441);
+  assert.equal(result.samples.at(-1).t, cfg.duration);
+  assert.equal(summarizeCpu(result.samples).cpuElapsedMs, cfg.duration);
+});
+
+test("sampleLoop covers a partial final interval without a large real sampling run", async () => {
+  const fake = virtualSampler();
+  const cfg = validateArgs(mk({ pid: "42", pidProvided: true, duration: 2500, durationProvided: true, interval: 1000, intervalProvided: true }));
+  const { samples } = await sampleLoop(cfg, fake.deps);
+  assert.deepEqual(samples.map((s) => s.t), [0, 1000, 2000, 2500]);
+  assert.deepEqual(fake.waits, [1000, 1000, 500]);
+});
+
+test("sampleLoop reports midpoint coverage when slow queries exceed the window", async () => {
+  const fake = virtualSampler({ costs: [300, 2500] });
+  const result = await sampleLoop({ pid: 42, duration: 2000, interval: 1000, maxSamples: 3 }, fake.deps);
+  assert.equal(fake.calls, 2);
+  assert.deepEqual(result.samples.map((s) => s.t), [0, 2100]);
+  assert.deepEqual(result.samples.map((s) => s.queryDurationMs), [300, 2500]);
+  assert.equal(summarizeCpu(result.samples).cpuElapsedMs, 2100);
+});
+
+test("sampleLoop reports target exit and errors, including before the baseline", async () => {
+  for (const state of [false, new Error("virtual query failure")]) {
+    for (const first of [true, false]) {
+      const fake = virtualSampler({ states: first ? [state] : [true, state] });
+      const result = await sampleLoop({ pid: 42, duration: 2000, interval: 1000, maxSamples: 3 }, fake.deps);
+      assert.equal(result.samples.length, first ? 0 : 1);
+      assert.equal(result.targetExited, state === false);
+      assert.equal(result.error, state === false ? null : state.message);
+      assert.equal(summarizeCpu(result.samples).cpuPercent.mean, null);
+      assert.equal(summarizeCpu(result.samples).cpuElapsedMs, 0);
+    }
+  }
 });
