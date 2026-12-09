@@ -2,6 +2,27 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.2.1 - 2026-12-09
+
+### Features
+
+- Add a Markets page to the More menu, with filters for mainland Chinese, Hong Kong and US stocks, major indices and macro indicators.
+- Provide gold spot and continuous futures, WTI crude continuous futures, the US 10-year Treasury yield, and USD/CNY and USD/CNH exchange rates alongside stock quotes.
+- Manage a locally saved watchlist of up to 30 instruments, add stocks by exchange and symbol, and pin Markets to show it when the main panel reopens.
+- Refresh visible quotes on a 30-second schedule, pause polling when the window is hidden, and respect the network preference. Coalesce requests and retain in-memory quotes with cache/error information after failures.
+- Show quote-source times, units, percentage changes and delay information, with source definitions available from the page footer.
+
+### Fixes
+
+- Hide date-detail weather cards when the selected date has no usable forecast, instead of showing unavailable or unrelated weather. Keep the optional current-weather header unchanged.
+
+### Data Sources
+
+- Markets uses public reference feeds from Tencent, Sina and Eastmoney. Quotes may be delayed, unavailable or retained from the last trading day; Hong Kong quotes are marked as approximately 15 minutes delayed. This is not a trading-grade real-time feed.
+- Only the watchlist is persisted; quotes are cached in memory. Selected symbols are sent to the providers while Markets is open and networking is enabled. Commercial use or redistribution requires separate data-rights verification.
+
+[Full Changelog](https://github.com/l9rw/dogeCalendar/compare/v0.2.0...v0.2.1)
+
 ## 0.2.0 - 2026-12-09
 
 ### Features
