@@ -352,6 +352,32 @@ test("settings synchronize across windows without redundant notifications", asyn
     assert.equal(properties.get("--shell-bg"), "#161312");
   });
 
+  await t.test("default accent stays white on every platform, window and color mode", async () => {
+    const { colorThemes } = await import("../data/colors.ts");
+    const classic = colorThemes.find((palette) => palette.id === "classic");
+    const appearance = { ...useSettingsStore.getState().appearance, ...classic, colorTheme: classic.id };
+    for (const platform of ["windows", "macos"]) {
+      for (const nativeGlass of ["false", "true"]) {
+        const properties = new Map();
+        document.documentElement = {
+          dataset: { platform, nativeGlass },
+          style: { setProperty: (key, value) => properties.set(key, value) },
+        };
+        for (const theme of ["light", "dark", "system"]) {
+          for (const systemDark of [false, true]) {
+            applyAppearance(theme, systemDark, appearance);
+            assert.equal(properties.get("--on-accent"), "#FFFFFF");
+            assert.equal(properties.get("--blue"), classic.lightAccent);
+          }
+        }
+        applyAppearance("light", false, { ...appearance, lightAccent: "#FFFF00" });
+        assert.equal(properties.get("--on-accent"), "#000000");
+        applyAppearance("light", false, appearance);
+        assert.equal(properties.get("--on-accent"), "#FFFFFF");
+      }
+    }
+  });
+
   await t.test("every color theme and appearance control has bilingual labels", async () => {
     const { colorThemes } = await import("../data/colors.ts");
     const { translator } = await import("../data/i18n.ts");

@@ -2,7 +2,7 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
-## 0.2.0 - 2026-12-08
+## 0.2.0 - 2026-12-09
 
 ### Features
 
@@ -25,7 +25,8 @@
 - Correct historical holiday breaks and cross-year New Year rest/workday markers, including caching of announcements that span two calendar years.
 - Prevent calendar shortcuts from interfering with menus, editing controls and IME composition; add keyboard menu navigation and return to month view when selecting Today.
 - Refresh dates when panels reopen or cross midnight, and keep world clocks on the same minute with current timezone offsets across daylight-saving transitions.
-- Improve Today markers, week-number badges and enabled-toggle contrast for built-in and custom accent colors.
+- Improve Today-marker and week-number text contrast for other accent colors while preserving the classic white-on-blue palette in light and dark modes.
+- Keep settings switch thumbs white on Windows and macOS, independently of the accent text color.
 - Require a successful Bark response code in addition to HTTP success, and reject oversized, truncated or invalid push responses.
 
 ### Performance
@@ -37,6 +38,7 @@
 
 ### Release
 
+- Republish v0.2.0 with the classic-palette and switch-thumb corrections, without changing the version number.
 - Run frontend and native tests on Windows x86_64 and macOS Apple Silicon before packaging, and publish release notes from the versioned changelog.
 - Verify the generated offline lunar recurrence table in CI.
 - Update development-tool dependencies to address the Vite and source-map-js security advisories.

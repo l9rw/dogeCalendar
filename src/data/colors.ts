@@ -99,6 +99,8 @@ export function colorName(hex: string, list: ColorInfo[], inChinese: boolean): s
 }
 
 export function accentForeground(hex: string): "#000000" | "#FFFFFF" {
+  // Preserve the shipped white-on-blue palette instead of maximizing its contrast.
+  if (hex.toLowerCase() === DEFAULT_ACCENT.toLowerCase()) return "#FFFFFF";
   const rgb = hex.slice(1).match(/.{2}/g)?.map((value) => parseInt(value, 16) / 255);
   if (!rgb || rgb.length !== 3 || rgb.some((value) => !Number.isFinite(value))) return "#FFFFFF";
   const linear = rgb.map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
