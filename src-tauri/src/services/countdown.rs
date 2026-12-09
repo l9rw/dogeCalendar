@@ -593,6 +593,8 @@ mod tests {
                     Err(error) => panic!("Mock accept failed: {error}"),
                 }
             };
+            // Accepted sockets can inherit the listener's nonblocking mode on macOS.
+            socket.set_nonblocking(false).unwrap();
             socket.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
             socket.set_write_timeout(Some(Duration::from_secs(5))).unwrap();
             let mut request = Vec::new();
