@@ -128,6 +128,7 @@ export function WeatherCard({ selectedDate }: { selectedDate?: string }) {
   };
 
   if (!weatherEnabled) return null;
+  if (selectedDate && !forecast) return null;
 
   if (!data && loading && !refreshing) {
     return (
