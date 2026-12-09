@@ -124,6 +124,40 @@ export const weatherApi = {
   clearCache: () => invoke<void>("weather_clear_cache"),
 };
 
+export type MarketGroup = "cn" | "hk" | "us" | "macro";
+export type MarketInstrument = {
+  id: string;
+  name_zh: string;
+  name_en: string;
+  group: MarketGroup;
+  kind: "stock" | "index" | "commodity" | "yield" | "fx";
+  unit: string;
+  source: string;
+  delay_seconds: number | null;
+};
+export type MarketQuote = {
+  price: number;
+  change: number | null;
+  change_percent: number | null;
+  as_of: number;
+  received_at: number;
+};
+export type MarketItem = {
+  instrument: MarketInstrument;
+  quote: MarketQuote | null;
+  stale: boolean;
+  error: string | null;
+};
+export type MarketSnapshot = { items: MarketItem[]; network_enabled: boolean };
+
+export const marketApi = {
+  presets: () => invoke<MarketInstrument[]>("market_presets"),
+  watchlist: () => invoke<MarketInstrument[]>("market_watchlist"),
+  add: (id: string) => invoke<MarketInstrument[]>("market_add", { id }),
+  remove: (id: string) => invoke<MarketInstrument[]>("market_remove", { id }),
+  quotes: () => invoke<MarketSnapshot>("market_quotes"),
+};
+
 export const autostartApi = {
   get: () => invoke<boolean>("autostart_get"),
   set: (enabled: boolean) => invoke<boolean>("autostart_set", { enabled }),

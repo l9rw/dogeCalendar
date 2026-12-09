@@ -53,6 +53,7 @@ export type SettingsState = {
   modules: ModulePrefs;
   detailModules: DetailModule[];
   weather: WeatherPreferences;
+  marketPinned: boolean;
   launchAtLogin: boolean;
   ready: boolean;
   persistenceError: string | null;
@@ -71,6 +72,7 @@ export type SettingsState = {
   setDetailModuleVisible: (id: DetailModuleId, visible: boolean) => void;
   moveDetailModule: (id: DetailModuleId, offset: -1 | 1) => void;
   setWeatherPref: <K extends keyof WeatherPreferences>(key: K, value: WeatherPreferences[K]) => void;
+  setMarketPinned: (pinned: boolean) => void;
   setLaunchAtLogin: (enabled: boolean) => void;
   hydrateLaunchAtLogin: (enabled: boolean) => void;
 };
@@ -86,6 +88,7 @@ type Persisted = {
   modules: ModulePrefs;
   detailModules: DetailModule[];
   weather: WeatherPreferences;
+  marketPinned: boolean;
 };
 
 const defaults: Persisted = {
@@ -114,6 +117,7 @@ const defaults: Persisted = {
   modules: DEFAULT_MODULES,
   detailModules: loadDetailModules(undefined),
   weather: loadWeatherPreferences(undefined),
+  marketPinned: false,
 };
 
 function load(): Persisted {
@@ -150,6 +154,7 @@ function load(): Persisted {
       modules: loadModulePreferences(parsed.modules),
       detailModules: loadDetailModules(parsed.detailModules),
       weather: loadWeatherPreferences(parsed.weather),
+      marketPinned: parsed.marketPinned === true,
     };
 }
 
@@ -163,6 +168,7 @@ function persist(state: Persisted) {
     modules: state.modules,
     detailModules: state.detailModules,
     weather: state.weather,
+    marketPinned: state.marketPinned,
   };
   localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
 }
@@ -175,7 +181,7 @@ function mergeSaved(current: SettingsState, saved: Persisted): SettingsState {
   const detailModules = current.detailModules.length === saved.detailModules.length
     && current.detailModules.every((item, i) => shallow(item, saved.detailModules[i])) ? current.detailModules : saved.detailModules;
   const weather = shallow(current.weather, saved.weather) ? current.weather : saved.weather;
-  if (current.theme === saved.theme && current.language === saved.language
+  if (current.theme === saved.theme && current.language === saved.language && current.marketPinned === saved.marketPinned
     && appearance === current.appearance && calendar === current.calendar && update === current.update
     && modules === current.modules && detailModules === current.detailModules && weather === current.weather) return current;
   return { ...current, ...saved, appearance, calendar, update, modules, detailModules, weather };
@@ -211,6 +217,7 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
     modules: initial.modules,
     detailModules: initial.detailModules,
     weather: initial.weather,
+    marketPinned: initial.marketPinned,
     launchAtLogin: false,
     ready: false,
     persistenceError,
@@ -274,6 +281,9 @@ export const useSettingsStore = create<SettingsState>((set, get) => {
     },
     setWeatherPref: (key, value) => {
       commit((saved) => ({ ...saved, weather: loadWeatherPreferences({ ...saved.weather, [key]: value }) }));
+    },
+    setMarketPinned: (marketPinned) => {
+      commit((saved) => ({ ...saved, marketPinned }));
     },
     setLaunchAtLogin: (enabled) => {
       set({ launchAtLogin: enabled });

@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+pub mod markets;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct City {
@@ -97,6 +98,8 @@ pub struct StoreData {
     // Only a missing field gets defaults; [] is an intentional empty list.
     #[serde(default = "crate::services::world_time::default_clocks")]
     pub world_clocks: Vec<WorldClockConfig>,
+    #[serde(default = "markets::default_watchlist")]
+    pub market_watchlist: Vec<String>,
     #[serde(default = "default_true")]
     pub use_24_hour: bool,
     #[serde(default)]
@@ -222,6 +225,7 @@ impl Default for StoreData {
     fn default() -> Self {
         StoreData {
             world_clocks: crate::services::world_time::default_clocks(),
+            market_watchlist: markets::default_watchlist(),
             use_24_hour: true,
             location: None,
             weather: None,

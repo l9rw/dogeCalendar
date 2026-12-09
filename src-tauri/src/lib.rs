@@ -1696,6 +1696,11 @@ pub fn run() {
             commands::location::location_clear,
             commands::weather::weather_get,
             commands::weather::weather_clear_cache,
+            commands::markets::market_presets,
+            commands::markets::market_watchlist,
+            commands::markets::market_add,
+            commands::markets::market_remove,
+            commands::markets::market_quotes,
         ])
         .setup(move |app| {
             #[cfg(windows)]

@@ -434,6 +434,46 @@ test("settings synchronize across windows without redundant notifications", asyn
     assert.deepEqual(useSettingsStore.getState().weather, { temperatureUnit: "celsius", showInHeader: false });
   });
 
+  await t.test("market pin persists, synchronizes and defaults off for old or malformed preferences", () => {
+    assert.equal(useSettingsStore.getState().marketPinned, false);
+    useSettingsStore.getState().setMarketPinned(true);
+    assert.equal(saved().marketPinned, true);
+    const before = useSettingsStore.getState();
+    const count = notifications;
+    window.dispatchEvent(new Event("focus"));
+    assert.equal(useSettingsStore.getState(), before);
+    assert.equal(notifications, count);
+    save({ ...saved(), marketPinned: false });
+    storageEvent("calendar-settings");
+    assert.equal(useSettingsStore.getState().marketPinned, false);
+    assert.equal(useSettingsStore.getState().calendar, before.calendar);
+    assert.equal(useSettingsStore.getState().modules, before.modules);
+    save({ ...saved(), marketPinned: true });
+    document.hidden = true;
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(useSettingsStore.getState().marketPinned, false);
+    document.hidden = false;
+    document.dispatchEvent(new Event("visibilitychange"));
+    assert.equal(useSettingsStore.getState().marketPinned, true);
+    const { marketPinned, ...legacy } = saved();
+    for (const data of [legacy, { ...legacy, marketPinned: "true" }, { ...legacy, marketPinned: 1 }]) {
+      save(data);
+      storageEvent("calendar-settings");
+      assert.equal(useSettingsStore.getState().marketPinned, false);
+    }
+    const originalWrite = localStorage.setItem;
+    localStorage.setItem = () => { throw new Error("pin storage failed"); };
+    try {
+      useSettingsStore.getState().setMarketPinned(true);
+      assert.equal(useSettingsStore.getState().marketPinned, false);
+      assert.match(useSettingsStore.getState().persistenceError, /pin storage failed/);
+    } finally { localStorage.setItem = originalWrite; }
+    useSettingsStore.getState().retryPersistence();
+    assert.equal(useSettingsStore.getState().marketPinned, true);
+    assert.equal(saved().marketPinned, true);
+    useSettingsStore.getState().setMarketPinned(false);
+  });
+
   await t.test("daily return control has bilingual labels", async () => {
     const { translator } = await import("../data/i18n.ts");
     for (const language of ["zh_CN", "en_US"]) {

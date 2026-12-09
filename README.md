@@ -16,6 +16,7 @@ Implemented:
 - Personal countdowns on the calendar, with one-time, daily, weekly, monthly and Gregorian or lunar yearly reminders. After sleep or restart, mark missed reminders silently or send the most recent one once per event.
 - Gregorian/lunar date lookup and a date calculator that accounts for Chinese holiday and make-up workday arrangements when data is available
 - Searchable world clocks with 12/24-hour display and saved city choices
+- Market reference quotes for mainland Chinese, Hong Kong and US watchlists, major indices and selected macro indicators
 - Open-Meteo weather with date-matched forecasts, Celsius/Fahrenheit display and an optional temperature in the calendar header
 - Customizable date-detail modules, with visibility controls, ordering and a live side-by-side preview
 - Signed in-app updates with download progress and cancellation before installation
@@ -199,6 +200,7 @@ dogeCalendar/
 - The global wake shortcut defaults to `Ctrl+Shift+D` on Windows and `Cmd+Shift+D` on macOS. Record or enter a replacement in Calendar settings; a conflict leaves the old binding intact.
 - Use the arrows or month/year selectors to navigate; the Today button returns to the current date.
 - Open the world clock from the More menu. Set theme, location and weather options in Settings.
+- Open Markets from the More menu to filter quotes and manage up to 30 instruments by symbol. Pin it to reopen on Markets; visible quotes refresh on a 30-second schedule and polling pauses when hidden.
 - Closing the panel hides it; reopen it with the Windows taskbar clock or macOS menu bar icon.
 
 ## Architecture direction
@@ -222,6 +224,8 @@ World clocks, weather, location, caching and external requests use the Rust laye
 The almanac, lunar date lookup and personal countdowns work offline. System reminders do not send event details to a third party. Enabling Bark or ServerChan sends event titles and times to the selected service; keys are stored in the system credential store.
 
 Online weather sends coordinates to Open-Meteo. IP-based location services receive your IP address if automatic location is used; a saved manual location avoids that lookup. Location, weather cache and countdowns are stored locally. Settings can clear the saved location and weather cache. There is no account or cloud sync.
+
+Markets sends selected symbols to public Tencent, Sina and Eastmoney quote endpoints while the page is open and networking is enabled. Only the watchlist is saved locally; quotes are cached in memory and may be delayed or unavailable. Hong Kong quotes are marked as approximately 15 minutes delayed. These are reference feeds, not trading-grade real-time data; commercial use or redistribution requires separate data-rights verification.
 
 ## License
 

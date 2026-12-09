@@ -74,6 +74,7 @@ pub struct AppState {
     // GUI dispatch or await; failed writes leave the old flags retryable.
     runtime_preferences: Mutex<()>,
     pub weather_task: Arc<WeatherTaskSlot>,
+    pub markets: crate::services::markets::MarketRuntime,
     // Last global-shortcut registration error (None when registered cleanly).
     // Surfaced to the UI so a conflict is visible without disabling the app.
     pub global_shortcut_error: Mutex<Option<String>>,
@@ -105,6 +106,7 @@ impl AppState {
             network_enabled: Arc::new(AtomicBool::new(network_enabled)),
             runtime_preferences: Mutex::new(()),
             weather_task: Arc::new(WeatherTaskSlot::new()),
+            markets: crate::services::markets::MarketRuntime::default(),
             global_shortcut_error: Mutex::new(None),
             wake_shortcut: crate::wake_shortcut::Runtime::default(),
         }
@@ -161,6 +163,7 @@ impl AppState {
             .commit
             .lock()
             .map_err(|error| error.to_string())?;
+        let mut markets = self.markets.cache.lock().map_err(|error| error.to_string())?;
         self.store.transaction(|data| {
             data.weather_enabled = weather_enabled;
             data.network_enabled = network_enabled;
@@ -172,6 +175,10 @@ impl AppState {
             .store(network_enabled, Ordering::Relaxed);
         if !weather_enabled || !network_enabled {
             self.weather_task.invalidate_locked();
+        }
+        if !network_enabled {
+            markets.invalidate();
+            self.markets.cancel.notify_waiters();
         }
         Ok(true)
     }

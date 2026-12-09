@@ -29,6 +29,7 @@ import { calendarKeyAction, menuFocusIndex } from "./services/calendarKeyboard";
 import { nextCountdownText } from "./services/countdown";
 import { parseCivilDate } from "./services/dateTools";
 import { DateJumpDialog } from "./components/DateJumpDialog";
+import { MarketPanel } from "./components/MarketPanel";
 
 type CalendarDay = {
   date: Date;
@@ -367,7 +368,7 @@ function CalendarApp() {
   const [showSettings, setShowSettings] = useState(false);
   const [settingsView, setSettingsView] = useState<"menu" | "update" | "countdown" | "modules">("menu");
   const [detailRequest, setDetailRequest] = useState<{ seq: number; date?: string }>({ seq: 0 });
-  const [infoPanel, setInfoPanel] = useState<"about" | null>(null);
+  const [infoPanel, setInfoPanel] = useState<"about" | "markets" | null>(() => useSettingsStore.getState().marketPinned ? "markets" : null);
   const [feedbackFailed, setFeedbackFailed] = useState(false);
   const { currentVersion: appVersion, status: updateStatus, release: updateRelease, error: updateError,
     progress: updateProgress, cancelling: updateCancelling, controller: updates } = useUpdates();
@@ -408,7 +409,19 @@ function CalendarApp() {
         setShowDateJump(false);
       },
     });
-    const onOpen = () => { if (active) handleOpen(); };
+    const onOpen = () => {
+      if (!active) return;
+      handleOpen();
+      // Read the current persisted choice, not the value captured at startup.
+      if (useSettingsStore.getState().marketPinned) {
+        setShowSettings(false);
+        setShowToolbarMenu(false);
+        setShowDateJump(false);
+        setInfoPanel("markets");
+      } else {
+        setInfoPanel((current) => current === "markets" ? null : current);
+      }
+    };
     const nativeWindow = "__TAURI_INTERNALS__" in window ? getCurrentWindow() : null;
     const onVisibility = () => { if (!document.hidden) onOpen(); };
     if (nativeWindow) {
@@ -551,7 +564,7 @@ function CalendarApp() {
       if (showToolbarMenu) { setShowToolbarMenu(false); toolbarToggle.current?.focus(); }
       else if (showDateJump) setShowDateJump(false);
       else if (showSettings) setShowSettings(false);
-      else if (infoPanel) setInfoPanel(null);
+      else if (infoPanel) { setInfoPanel(null); requestAnimationFrame(() => toolbarToggle.current?.focus()); }
       else if ("__TAURI_INTERNALS__" in window) void invoke("hide_calendar").catch(console.error);
     };
     document.addEventListener("keydown", onEscape);
@@ -621,10 +634,10 @@ function CalendarApp() {
         setSettingsView(payload.view);
         setShowSettings(true);
       }),
-       listen("taskbar-calendar-click", () => {
-       setShowSettings(false);
-       setInfoPanel(null);
-        }),
+      listen("taskbar-calendar-click", () => {
+        setShowSettings(false);
+        setInfoPanel(useSettingsStore.getState().marketPinned ? "markets" : null);
+      }),
       listen("open-settings", () => {
       openSettings();
       }),
@@ -656,7 +669,8 @@ function CalendarApp() {
 
   return (
     <main className="calendar-shell">
-      {infoPanel ? (
+      {infoPanel === "markets" ? <MarketPanel onClose={() => { setInfoPanel(null); requestAnimationFrame(() => toolbarToggle.current?.focus()); }}
+        onSettings={() => { openSettings(); setSettingsView("modules"); }} /> : infoPanel === "about" ? (
         <section className="settings-panel info-panel" aria-label={t("settings.about")}>
           <div className="settings-header">
             <div><h2>{t("settings.about")}</h2></div>
@@ -784,6 +798,10 @@ function CalendarApp() {
                     event.preventDefault(); items.forEach((item, i) => { item.tabIndex = i === index ? 0 : -1; }); items[index].focus();
                   }
                 }}>
+                  <button role="menuitem" className="toolbar-menu-item" onClick={() => { setShowToolbarMenu(false); setInfoPanel("markets"); }}>
+                    <svg className="toolbar-menu-icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M6 15l4-5 4 3 7-8" /></svg>
+                    <span>{t("markets.title")}</span>
+                  </button>
                   {modules.worldClock && <button
                     role="menuitem"
                     className="toolbar-menu-item"
