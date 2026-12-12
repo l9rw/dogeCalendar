@@ -2,6 +2,23 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.2.2 - 2026-12-12
+
+### Performance
+
+- Schedule countdown checks around the next reminder and stop polling when none are pending. Recalculate the schedule as soon as an event is added, edited or deleted.
+- Share one timer per window and refresh the year summary by the second, minute or day as needed by its template. Pause clock updates and market polling when the panel is hidden.
+
+### Fixes and Improvements
+
+- Open Settings, Online Update and About directly from the native menu, even when Markets is pinned or another page was previously open.
+- Hide other auxiliary panels when switching between date details, world clocks and appearance settings to prevent overlapping windows and stale previews.
+- Improve text contrast for week numbers, date details and links across light, dark and custom color schemes.
+- On macOS, use the app language for the menu bar weekday, tooltip and context menu. Refresh dates and recheck reminders at midnight, on wake and after system clock or time zone changes.
+- On older macOS versions, respect custom panel background colors. With Reduce Transparency enabled, lock glass opacity at 100% and restore the saved value when the setting is turned off.
+
+[Full Changelog](https://github.com/l9rw/dogeCalendar/compare/v0.2.1...v0.2.2)
+
 ## 0.2.1 - 2026-12-09
 
 ### Features
