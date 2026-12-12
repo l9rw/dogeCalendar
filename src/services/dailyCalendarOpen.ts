@@ -1,3 +1,10 @@
+// Matches the serialized Rust OpenTarget. Only a normal open follows the home preference.
+export type OpenTarget = "home" | "settings" | "update" | "about";
+
+export function openDestination(target: OpenTarget, marketPinned: boolean) {
+  return target === "home" ? (marketPinned ? "markets" : "calendar") : target;
+}
+
 export function createDailyCalendarOpenHandler(options: {
   isEnabled: () => boolean;
   returnToToday: (date: Date) => void;

@@ -19,9 +19,14 @@ export function remainingYearDays(from: Date, holidayYears: HolidayYears) {
   return { days, workdays, restdays };
 }
 
-export function yearSummaryUsesClock(template: string): boolean {
-  return [...template.matchAll(/\{(?:date|time):([^{}]+)\}/g)]
-    .some((match) => /[HhmsA]/.test(match[1].replace(/\[[^\]]*\]/g, "")));
+export function yearSummaryInterval(template: string): "second" | "minute" | "day" {
+  let interval: "minute" | "day" = "day";
+  for (const match of template.matchAll(/\{(?:date|time):([^{}]+)\}/g)) {
+    const format = match[1].replace(/\[[^\]]*\]/g, "");
+    if (format.includes("s")) return "second";
+    if (/[HhmA]/.test(format)) interval = "minute";
+  }
+  return interval;
 }
 
 export function formatYearSummary(

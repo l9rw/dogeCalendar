@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
 import test from "node:test";
-import { accentForeground, accentColors, colorThemes, DEFAULT_ACCENT } from "../data/colors.ts";
+import { accentForeground, accentPalette, accentColors, colorThemes, DEFAULT_ACCENT } from "../data/colors.ts";
 
 const luminance = (hex) => hex.slice(1).match(/.{2}/g).map((value) => parseInt(value, 16) / 255)
   .map((v) => v <= .04045 ? v / 12.92 : ((v + .055) / 1.055) ** 2.4)
@@ -28,6 +28,19 @@ test("other built-in accents and palette modes keep at least 4.5:1 text contrast
   assert.equal(accentForeground("#FFFF00"), "#000000");
   assert.equal(accentForeground("#00FF00"), "#000000");
   assert.equal(accentForeground("#000000"), "#FFFFFF");
+});
+
+test("week numbers and small accent labels adapt to both light and dark surfaces", () => {
+  const swatches = [...accentColors.map(({ hex }) => hex), ...colorThemes.flatMap((theme) => [theme.lightAccent, theme.darkAccent])];
+  for (const accent of swatches) {
+    const light = accentPalette(accent, false);
+    const dark = accentPalette(accent, true);
+    const [low, high] = [light.foreground, light.fill].map(luminance).sort((a, b) => a - b);
+    assert.ok((high + .05) / (low + .05) >= 5, accent);
+    assert.equal(dark.fill, light.fill);
+    assert.equal(dark.foreground, light.foreground);
+    assert.ok(luminance(light.ink) <= .1 && luminance(dark.ink) >= .6, accent);
+  }
 });
 
 test("switch thumbs stay white independently of text contrast on either platform", async () => {

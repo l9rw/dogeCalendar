@@ -33,6 +33,8 @@ export function useCountdownCalendar(start: string, end: string) {
     const listeners = [
       listen("countdowns-changed", refresh),
       panel.listen(panel.label === "main" ? "calendar-opened" : "detail-date-changed", refresh),
+      panel.listen("panel-hidden", refresh),
+      panel.listen("system-time-changed", refresh),
       panel.onFocusChanged(refresh),
     ];
     void Promise.allSettled(listeners).then(() => { if (active) void refresh(); });

@@ -89,7 +89,11 @@ export function MarketPanel({ onClose, onSettings }: { onClose: () => void; onSe
       if (useSettingsStore.getState().marketPinned) setManaging(false);
       update();
     };
-    for (const subscription of [nativeWindow.onFocusChanged(update), nativeWindow.listen("calendar-opened", onOpen)]) {
+    for (const subscription of [
+      nativeWindow.onFocusChanged(update),
+      nativeWindow.listen("calendar-opened", onOpen),
+      nativeWindow.listen("panel-hidden", update),
+    ]) {
       void subscription.then((unlisten) => { if (disposed) unlisten(); else listeners.push(unlisten); }).catch(console.error);
     }
     document.addEventListener("visibilitychange", update);

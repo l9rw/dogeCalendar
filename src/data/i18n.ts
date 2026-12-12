@@ -386,6 +386,7 @@ const zh: Dict = {
   "colorTheme.cobalt.desc": "纯净天际蓝与深海夜色",
   "appearance.glassOpacity": "玻璃背景不透明度",
   "appearance.glassOpacity.desc": "调节背景遮罩强度，0% 最透明，100% 不透明。",
+  "appearance.glassOpacity.reduced": "macOS 已开启“降低透明度”，背景保持不透明。关闭该选项后会恢复之前的设置。",
 
   "calendar.startWeekOn": "星期开始于",
   "calendar.showLunar": "显示农历",
@@ -447,6 +448,7 @@ const zh: Dict = {
   "weekday.full.fri": "星期五",
   "weekday.full.sat": "星期六",
 
+  "menu.more": "更多",
   "menu.openCalendar": "打开日历",
   "menu.settings": "设置",
   "menu.onlineUpdate": "在线更新",
@@ -846,6 +848,7 @@ const en: Dict = {
   "colorTheme.cobalt.desc": "Crisp sky blue and midnight",
   "appearance.glassOpacity": "Glass background opacity",
   "appearance.glassOpacity.desc": "Adjust the background tint: 0% is clear, 100% is opaque.",
+  "appearance.glassOpacity.reduced": "Reduce Transparency is on in macOS. The background stays opaque until you turn it off, then your saved opacity returns.",
 
   "calendar.startWeekOn": "Start week on",
   "calendar.showLunar": "Show lunar calendar",
@@ -907,6 +910,7 @@ const en: Dict = {
   "weekday.full.fri": "Friday",
   "weekday.full.sat": "Saturday",
 
+  "menu.more": "More",
   "menu.openCalendar": "Open calendar",
   "menu.settings": "Settings",
   "menu.onlineUpdate": "Online update",
@@ -935,5 +939,20 @@ export function translator(language: Language) {
   return {
     t: (key: string) => dict[key] ?? key,
     inChinese,
+  };
+}
+
+export function menuBarLabels(language: Language) {
+  const { t, inChinese } = translator(language);
+  return {
+    tooltip: t("settings.calendar"),
+    openCalendar: t("menu.openCalendar"),
+    settings: t("menu.settings"),
+    onlineUpdate: t("menu.onlineUpdate"),
+    about: t("menu.about"),
+    quit: t("menu.quit"),
+    weekdays: ["sun", "mon", "tue", "wed", "thu", "fri", "sat"].map(
+      (key) => (inChinese ? "周" : "") + t(`weekday.${key}`),
+    ),
   };
 }

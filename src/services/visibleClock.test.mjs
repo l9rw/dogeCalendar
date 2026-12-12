@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { startVisibleClock } from "./visibleClock.ts";
+import { createVisibleClock } from "./visibleClock.ts";
 
 const settle = async () => { await Promise.resolve(); await Promise.resolve(); };
 
@@ -10,17 +10,50 @@ function fixture(isVisible = () => true, interval = "second") {
   const errors = [];
   let time = new Date(2026, 9, 4, 14, 45, 12, 250).getTime();
   let id = 0;
-  const clock = startVisibleClock({
+  const clock = createVisibleClock({
     isVisible,
-    interval,
-    update: (date) => dates.push(date),
     now: () => new Date(time),
     schedule: (callback, delay) => { timers.set(++id, { callback, delay }); return id; },
     cancel: (timer) => timers.delete(timer),
     onError: (error) => errors.push(error),
   });
-  return { clock, dates, timers, errors, setTime: (value) => { time = value; } };
+  const unsubscribe = clock.subscribe({ interval, update: (date) => dates.push(date) });
+  void clock.refresh();
+  return { clock, dates, timers, errors, unsubscribe, setTime: (value) => { time = value; } };
 }
+
+test("a WebView shares one aligned timer and only queries native visibility on events", async () => {
+  let checks = 0;
+  const f = fixture(() => { checks++; return true; });
+  const minutes = [];
+  const days = [];
+  const stopMinutes = f.clock.subscribe({ interval: "minute", update: (value) => minutes.push(value) });
+  const stopDays = f.clock.subscribe({ interval: "day", update: (value) => days.push(value) });
+  await settle();
+  const advance = (hour, minute, second) => {
+    f.setTime(new Date(2026, 9, 4, hour, minute, second).getTime());
+    assert.equal(f.timers.size, 1);
+    const [id, timer] = [...f.timers][0];
+    f.timers.delete(id);
+    timer.callback();
+  };
+  advance(14, 45, 13);
+  assert.deepEqual([f.dates.length, minutes.length, days.length], [2, 1, 1]);
+  advance(14, 46, 0);
+  assert.deepEqual([f.dates.length, minutes.length, days.length], [3, 2, 1]);
+  f.unsubscribe();
+  assert.equal([...f.timers.values()][0].delay, 60000);
+  advance(14, 47, 0);
+  assert.deepEqual([f.dates.length, minutes.length, days.length], [3, 3, 1]);
+  stopMinutes();
+  assert.equal([...f.timers.values()][0].delay, (9 * 60 + 13) * 60000 + 50);
+  advance(24, 0, 0);
+  assert.deepEqual([f.dates.length, minutes.length, days.length], [3, 3, 2]);
+  assert.equal(checks, 1);
+  stopDays();
+  assert.equal(f.timers.size, 0);
+  f.clock.dispose();
+});
 
 test("visible clock updates immediately and schedules at the next second", async () => {
   const f = fixture();

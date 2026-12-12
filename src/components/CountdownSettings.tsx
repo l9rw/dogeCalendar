@@ -7,7 +7,7 @@ import { syncRuntimePreferences, useSettingsStore } from "../stores/settingsStor
 import { countdownApi, type CountdownEvent, type CountdownRepeat, type MissedPolicy, type NotificationChannel, type NotificationConfig } from "../services/countdownApi";
 import { countdownTarget, initialCountdownTime, localDateTimeValue, remainingTime, validBarkServer } from "../services/countdown";
 import { solarToLunar } from "../services/dateCalculation";
-import { startVisibleClock } from "../services/visibleClock";
+import { useVisibleDate } from "../hooks/useVisibleDate";
 
 export function CountdownSettings({ initialDate }: { initialDate?: string }) {
   const language = useSettingsStore((state) => state.language);
@@ -30,7 +30,7 @@ export function CountdownSettings({ initialDate }: { initialDate?: string }) {
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
   const [permission, setPermission] = useState<boolean | null>(null);
-  const [now, setNow] = useState(Date.now() / 1000);
+  const now = useVisibleDate(events.some((event) => event.next_at !== null) ? "second" : "day").getTime() / 1000;
   const refreshVersion = useRef(0);
   const actionRunning = useRef(false);
   const titleInput = useRef<HTMLInputElement>(null);
@@ -48,7 +48,6 @@ export function CountdownSettings({ initialDate }: { initialDate?: string }) {
     };
     const focus = () => {
       void refresh();
-      void clock.refresh();
       void isPermissionGranted().then((value) => { if (active) setPermission(value); }).catch(() => {});
     };
     const unlisten = listen("countdowns-changed", () => { void refresh(); });
@@ -56,24 +55,17 @@ export function CountdownSettings({ initialDate }: { initialDate?: string }) {
     void countdownApi.config().then((value) => { if (active) setConfig(value); })
       .catch((failure) => { if (active) setError(String(failure)); })
       .finally(() => { if (active) setLoading(false); });
-    const nativeWindow = getCurrentWindow();
-    const clock = startVisibleClock({
-      isVisible: () => nativeWindow.isVisible(),
-      update: (date) => setNow(date.getTime() / 1000),
-      schedule: (callback, delay) => window.setTimeout(callback, delay),
-      cancel: (timer) => window.clearTimeout(timer),
-      onError: (failure) => { if (active) setError(String(failure)); },
-    });
-    const unlistenFocus = nativeWindow.onFocusChanged(focus);
+    const unlistenTime = getCurrentWindow().listen("system-time-changed", () => { if (active) void refresh(); });
+    const unlistenFocus = getCurrentWindow().onFocusChanged(focus);
     void unlistenFocus.catch((failure) => { if (active) setError(String(failure)); });
     focus();
     window.addEventListener("focus", focus);
     document.addEventListener("visibilitychange", focus);
     return () => {
       active = false;
-      clock.dispose();
       window.removeEventListener("focus", focus);
       document.removeEventListener("visibilitychange", focus);
+      void unlistenTime.then((stop) => stop()).catch(console.error);
       void unlistenFocus.then((stop) => stop()).catch(() => {});
       void unlisten.then((stop) => stop()).catch(() => {});
     };

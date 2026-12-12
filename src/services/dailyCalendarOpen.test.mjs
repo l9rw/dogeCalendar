@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { createDailyCalendarOpenHandler } from "./dailyCalendarOpen.ts";
+import { menuBarLabels } from "../data/i18n.ts";
+import { createDailyCalendarOpenHandler, openDestination } from "./dailyCalendarOpen.ts";
 
 function fixture(enabled = true) {
   const dates = [];
@@ -63,5 +64,25 @@ test("daily boundary uses the local calendar date rather than UTC", () => {
   } finally {
     if (original === undefined) delete process.env.TZ;
     else process.env.TZ = original;
+  }
+});
+
+test("home respects pinning and explicit menu destinations always win", () => {
+  assert.equal(openDestination("home", false), "calendar");
+  assert.equal(openDestination("home", true), "markets");
+  for (const target of ["settings", "about", "update"]) {
+    assert.equal(openDestination(target, true), target);
+    assert.equal(openDestination(target, false), target);
+  }
+});
+
+test("native menu and Sunday-first icon labels follow the UI locale", () => {
+  const zh = menuBarLabels("zh_CN");
+  const en = menuBarLabels("en_US");
+  assert.deepEqual(zh.weekdays, ["周日", "周一", "周二", "周三", "周四", "周五", "周六"]);
+  assert.deepEqual(en.weekdays, ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"]);
+  for (const key of ["openCalendar", "settings", "onlineUpdate", "about", "quit", "tooltip"]) {
+    assert.match(zh[key], /[\p{Script=Han}]/u);
+    assert.match(en[key], /^[A-Za-z ]+$/);
   }
 });

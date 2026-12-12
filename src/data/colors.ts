@@ -98,12 +98,49 @@ export function colorName(hex: string, list: ColorInfo[], inChinese: boolean): s
   return found ? (inChinese ? found.name_zh : found.name_en) : hex;
 }
 
+function accentRgb(hex: string) {
+  const color = /^#[\da-f]{6}$/i.test(hex) ? hex : DEFAULT_ACCENT;
+  return [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16));
+}
+
+function luminance(rgb: number[]) {
+  const linear = rgb.map((channel) => {
+    const value = channel / 255;
+    return value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4;
+  });
+  return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
+}
+
 export function accentForeground(hex: string): "#000000" | "#FFFFFF" {
   // Preserve the shipped white-on-blue palette instead of maximizing its contrast.
-  if (hex.toLowerCase() === DEFAULT_ACCENT.toLowerCase()) return "#FFFFFF";
-  const rgb = hex.slice(1).match(/.{2}/g)?.map((value) => parseInt(value, 16) / 255);
-  if (!rgb || rgb.length !== 3 || rgb.some((value) => !Number.isFinite(value))) return "#FFFFFF";
-  const linear = rgb.map((value) => value <= 0.04045 ? value / 12.92 : ((value + 0.055) / 1.055) ** 2.4);
-  const luminance = 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2];
-  return (luminance + 0.05) / 0.05 >= 1.05 / (luminance + 0.05) ? "#000000" : "#FFFFFF";
+  if (hex.toLowerCase() === DEFAULT_ACCENT || !/^#[\da-f]{6}$/i.test(hex)) return "#FFFFFF";
+  const light = luminance(accentRgb(hex));
+  return (light + 0.05) / 0.05 >= 1.05 / (light + 0.05) ? "#000000" : "#FFFFFF";
+}
+
+// Find the smallest blend towards black or white meeting the requested luminance.
+// Check rounded channels so the final CSS color also satisfies the bound.
+function shade(rgb: number[], target: number, lighten: boolean) {
+  const matches = (color: number[]) => lighten ? luminance(color) >= target : luminance(color) <= target;
+  const mix = (amount: number) => rgb.map((channel) =>
+    Math.round(channel + ((lighten ? 255 : 0) - channel) * amount / 255));
+  let low = 0, high = matches(rgb) ? 0 : 255;
+  while (low < high) {
+    const mid = (low + high) >> 1;
+    if (matches(mix(mid))) high = mid;
+    else low = mid + 1;
+  }
+  return "#" + mix(high).map((value) => value.toString(16).padStart(2, "0")).join("");
+}
+
+export function accentPalette(hex: string, dark: boolean) {
+  const rgb = accentRgb(hex);
+  // Small badges need extra contrast. Prefer white lettering on saturated colors
+  // and retain light fills with black lettering. Both combinations reach 5:1.
+  const lightFill = luminance(rgb) >= 0.22;
+  return {
+    fill: lightFill ? hex.toLowerCase() : shade(rgb, 0.16, false),
+    foreground: lightFill ? "#000000" : "#ffffff",
+    ink: shade(rgb, dark ? 0.6 : 0.1, dark),
+  };
 }

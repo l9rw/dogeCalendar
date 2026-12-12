@@ -2,13 +2,13 @@ import { useMemo, useRef } from "react";
 import { useSettingsStore } from "../stores/settingsStore";
 import { translator } from "../data/i18n";
 import { dateKey, type HolidayYears } from "../services/calendarData";
-import { formatYearSummary, remainingYearDays, YEAR_SUMMARY_PARAMETERS, yearSummaryUsesClock } from "../services/yearSummary";
+import { formatYearSummary, remainingYearDays, YEAR_SUMMARY_PARAMETERS, yearSummaryInterval } from "../services/yearSummary";
 import { useVisibleDate } from "../hooks/useVisibleDate";
 
 export function YearSummaryText({ template, holidayYears, nextEvent, preview = false }: { template: string; holidayYears: HolidayYears; nextEvent: string; preview?: boolean }) {
   const language = useSettingsStore((state) => state.language);
   const { t, inChinese } = translator(language);
-  const current = useVisibleDate(yearSummaryUsesClock(template) ? "second" : "day");
+  const current = useVisibleDate(yearSummaryInterval(template));
   const today = dateKey(current);
   const counts = useMemo(() => remainingYearDays(current, holidayYears), [today, holidayYears]);
   const text = formatYearSummary(template, current, counts, inChinese ? "zh-CN" : "en-US", t("calendar.summaryUnavailable"), nextEvent);

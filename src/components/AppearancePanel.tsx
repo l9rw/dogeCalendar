@@ -39,6 +39,16 @@ export function AppearancePanel({ dark, onClose }: { dark: boolean; onClose: () 
   const { t, inChinese } = useMemo(() => translator(store.language), [store.language]);
   const isMac = document.documentElement.dataset.platform === "macos";
   const [glassAvailable, setGlassAvailable] = useState(() => document.documentElement.dataset.nativeGlass === "true");
+  const transparency = useMemo(() => isMac ? window.matchMedia("(prefers-reduced-transparency: reduce)") : null, [isMac]);
+  const [reducedTransparency, setReducedTransparency] = useState(() => transparency?.matches ?? false);
+  const opacity = reducedTransparency ? 100 : store.appearance.glassOpacity;
+  useEffect(() => {
+    if (!transparency) return;
+    const sync = () => setReducedTransparency(transparency.matches);
+    transparency.addEventListener("change", sync);
+    sync();
+    return () => transparency.removeEventListener("change", sync);
+  }, [transparency]);
   useEffect(() => {
     if (isMac && "__TAURI_INTERNALS__" in window) void invoke<boolean>("macos_glass_enabled").then(setGlassAvailable).catch(console.error);
   }, [isMac]);
@@ -92,10 +102,14 @@ export function AppearancePanel({ dark, onClose }: { dark: boolean; onClose: () 
           <div className="settings-section glass-opacity-setting">
             <label className="section-label" htmlFor="glass-opacity">{t("appearance.glassOpacity")}</label>
             <div className="glass-opacity-control">
-              <input id="glass-opacity" type="range" min="0" max="100" step="1" value={store.appearance.glassOpacity} onChange={(event) => store.setGlassOpacity(Number(event.target.value))} />
-              <output htmlFor="glass-opacity">{Math.round(store.appearance.glassOpacity)}%</output>
+              <input id="glass-opacity" type="range" min="0" max="100" step="1" value={opacity}
+                disabled={reducedTransparency} aria-describedby="glass-opacity-description"
+                onChange={(event) => store.setGlassOpacity(Number(event.target.value))} />
+              <output htmlFor="glass-opacity">{Math.round(opacity)}%</output>
             </div>
-            <p className="settings-description">{t("appearance.glassOpacity.desc")}</p>
+            <p id="glass-opacity-description" className="settings-description" aria-live="polite">
+              {t(reducedTransparency ? "appearance.glassOpacity.reduced" : "appearance.glassOpacity.desc")}
+            </p>
           </div>
         )}
       </div>

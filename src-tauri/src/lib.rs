@@ -45,6 +45,8 @@ mod commands;
 #[cfg(windows)]
 mod date_format;
 mod domain;
+#[cfg(target_os = "macos")]
+mod macos_time;
 mod providers;
 mod services;
 mod state;
@@ -326,7 +328,28 @@ fn schedule_windows_calendar_layout(app: &tauri::AppHandle) {
     });
 }
 
-fn show_calendar_at(app: &tauri::AppHandle, x: i32, y: i32) {
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+enum OpenTarget {
+    Home,
+    Settings,
+    Update,
+    About,
+}
+
+impl OpenTarget {
+    fn from_menu(id: &str) -> Option<Self> {
+        match id {
+            "open-calendar" => Some(Self::Home),
+            "settings" => Some(Self::Settings),
+            "online-update" => Some(Self::Update),
+            "about" => Some(Self::About),
+            _ => None,
+        }
+    }
+}
+
+fn show_calendar_at(app: &tauri::AppHandle, x: i32, y: i32, target: OpenTarget) {
     if let Some(window) = app.get_webview_window("main") {
         #[cfg(windows)]
         if let Err(error) = restore_windows_calendar_layout(&window, Some((x, y))) {
@@ -343,10 +366,29 @@ fn show_calendar_at(app: &tauri::AppHandle, x: i32, y: i32) {
             let _ = window.set_position(pos);
         }
         if window.show().is_ok() {
-            let _ = app.emit_to("main", "calendar-opened", ());
+            calendar_opened(app, target);
         }
         let _ = window.set_focus();
     }
+}
+
+fn hide_panel(window: &tauri::WebviewWindow) -> tauri::Result<()> {
+    window.hide()?;
+    // A non-key AppKit child can disappear without a focus or DOM visibility event.
+    let _ = window.emit_to(window.label(), "panel-hidden", ());
+    Ok(())
+}
+
+fn calendar_opened(app: &tauri::AppHandle, target: OpenTarget) {
+    // Native menus can switch pages while the previous preview is still visible.
+    for label in other_aux_panels("main") {
+        if let Some(window) = app.get_webview_window(label) {
+            if window.is_visible().unwrap_or(false) {
+                let _ = hide_panel(&window);
+            }
+        }
+    }
+    let _ = app.emit_to("main", "calendar-opened", target);
 }
 
 fn hide_main_panel(app: &tauri::AppHandle) {
@@ -354,7 +396,7 @@ fn hide_main_panel(app: &tauri::AppHandle) {
     MAIN_PANEL_FOCUSED.store(false, Ordering::Relaxed);
     for label in PANEL_LABELS {
         if let Some(window) = app.get_webview_window(label) {
-            let _ = window.hide();
+            let _ = hide_panel(&window);
         }
     }
 }
@@ -364,7 +406,7 @@ fn toggle_calendar_at(app: &tauri::AppHandle, x: i32, y: i32) {
         if window.is_visible().unwrap_or(false) {
             hide_main_panel(app);
         } else {
-            show_calendar_at(app, x, y);
+            show_calendar_at(app, x, y, OpenTarget::Home);
         }
     }
 }
@@ -856,7 +898,7 @@ fn menu_bar_icon() -> tauri::image::Image<'static> {
 }
 
 #[cfg(target_os = "macos")]
-fn menu_bar_date_icon(style: MenuBarStyle) -> tauri::image::Image<'static> {
+fn menu_bar_date_icon(style: MenuBarStyle, weekdays: &[String; 7]) -> tauri::image::Image<'static> {
     use objc2::{runtime::AnyObject, AnyThread};
     use objc2_app_kit::{
         NSAttributedStringNSStringDrawing, NSBezierPath, NSBitmapImageRep, NSColor,
@@ -910,9 +952,8 @@ fn menu_bar_date_icon(style: MenuBarStyle) -> tauri::image::Image<'static> {
     match style {
         MenuBarStyle::Date => draw_line(&today.day().to_string(), 32.0, 2.0),
         MenuBarStyle::WeekdayDate => {
-            let weekday = ["日", "一", "二", "三", "四", "五", "六"]
-                [today.weekday().num_days_from_sunday() as usize];
-            draw_line(&format!("周{weekday}"), 18.0, 22.0);
+            let weekday = &weekdays[today.weekday().num_days_from_sunday() as usize];
+            draw_line(weekday, if weekday.is_ascii() { 15.0 } else { 18.0 }, 22.0);
             draw_line(&today.day().to_string(), 22.0, 0.0);
         }
         MenuBarStyle::Calendar => unreachable!(),
@@ -958,11 +999,79 @@ fn update_menu_bar_icon(app: &tauri::AppHandle, style: MenuBarStyle) -> Result<(
     let icon = if style == MenuBarStyle::Calendar {
         menu_bar_icon()
     } else {
-        menu_bar_date_icon(style)
+        let menu = app.state::<MacMenuBar>();
+        let weekdays = menu.weekdays.lock().map_err(|e| e.to_string())?.clone();
+        menu_bar_date_icon(style, &weekdays)
     };
     tray.set_icon_with_as_template(Some(icon), style == MenuBarStyle::Calendar)
         .map_err(|error| error.to_string())?;
     enlarge_menu_bar_icon(&tray).map_err(|error| error.to_string())
+}
+
+#[cfg(target_os = "macos")]
+struct MacMenuBar {
+    menu: Menu<tauri::Wry>,
+    weekdays: std::sync::Mutex<[String; 7]>,
+}
+
+#[cfg(target_os = "macos")]
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MenuBarLabels {
+    tooltip: String,
+    open_calendar: String,
+    settings: String,
+    online_update: String,
+    about: String,
+    quit: String,
+    weekdays: [String; 7],
+}
+
+#[cfg(target_os = "macos")]
+#[tauri::command]
+fn menu_bar_labels_set(
+    app: tauri::AppHandle,
+    bar: tauri::State<'_, MacMenuBar>,
+    state: tauri::State<'_, AppState>,
+    labels: MenuBarLabels,
+) -> Result<(), String> {
+    // Keep the original menu and its event handlers, including while detached.
+    for (id, text) in [
+        ("open-calendar", labels.open_calendar),
+        ("settings", labels.settings),
+        ("online-update", labels.online_update),
+        ("about", labels.about),
+        ("quit", labels.quit),
+    ] {
+        let item = bar.menu.get(id).ok_or("missing menu item")?;
+        item.as_menuitem()
+            .ok_or("unexpected menu item")?
+            .set_text(text)
+            .map_err(|error| error.to_string())?;
+    }
+    app.tray_by_id("calendar-menu-bar")
+        .ok_or("missing menu bar")?
+        .set_tooltip(Some(labels.tooltip))
+        .map_err(|error| error.to_string())?;
+    *bar.weekdays.lock().map_err(|e| e.to_string())? = labels.weekdays;
+    let style = menu_bar_style_get(state);
+    if style == MenuBarStyle::WeekdayDate {
+        update_menu_bar_icon(&app, style)?;
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn macos_time_changed(app: &tauri::AppHandle) {
+    let state = app.state::<AppState>();
+    state.countdown_schedule.clock_changed();
+    let _ = app.emit("system-time-changed", ());
+    let style = menu_bar_style_get(state);
+    if style != MenuBarStyle::Calendar {
+        if let Err(error) = update_menu_bar_icon(app, style) {
+            eprintln!("calendar tray: failed to refresh date: {error}");
+        }
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -993,7 +1102,7 @@ fn menu_bar_style_set(
 }
 
 #[cfg(target_os = "macos")]
-fn show_calendar_below_tray(app: &tauri::AppHandle) {
+fn show_calendar_below_tray(app: &tauri::AppHandle, target: OpenTarget) {
     let Some(window) = app.get_webview_window("main") else {
         #[cfg(debug_assertions)]
         eprintln!("calendar tray: main window missing");
@@ -1025,6 +1134,7 @@ fn show_calendar_below_tray(app: &tauri::AppHandle) {
         return;
     };
     MAIN_PANEL_FOCUSED.store(false, Ordering::Relaxed);
+    PANEL_FOCUS_GENERATION.fetch_add(1, Ordering::Relaxed);
     // A key window in an inactive app still requires a click before its webview
     // receives input. Activate the accessory app when opening the calendar.
     match window.ns_window() {
@@ -1054,7 +1164,11 @@ fn show_calendar_below_tray(app: &tauri::AppHandle) {
             )
             .activateIgnoringOtherApps(true);
             panel.makeKeyAndOrderFront(None);
-            let _ = app.emit_to("main", "calendar-opened", ());
+            // Reopening from the menu while already key sends no new Focused(true).
+            if panel.isKeyWindow() {
+                MAIN_PANEL_FOCUSED.store(true, Ordering::Relaxed);
+            }
+            calendar_opened(app, target);
             #[cfg(debug_assertions)]
             eprintln!("calendar tray: show at AppKit ({x}, {y}), screen={visible_frame:?}");
         },
@@ -1082,7 +1196,7 @@ fn toggle_calendar_below_tray(app: &tauri::AppHandle) {
         if visible && on_active_space {
             hide_main_panel(app);
         } else {
-            show_calendar_below_tray(app);
+            show_calendar_below_tray(app, OpenTarget::Home);
         }
     }
 }
@@ -1101,10 +1215,12 @@ fn setup_macos_menu_bar(app: &mut tauri::App) -> tauri::Result<()> {
         .lock()
         .expect("store mutex poisoned")
         .menu_bar_style;
+    // The main WebView supplies localized labels once it has loaded preferences.
+    let weekdays = ["周日", "周一", "周二", "周三", "周四", "周五", "周六"].map(String::from);
     let icon = if style == MenuBarStyle::Calendar {
         menu_bar_icon()
     } else {
-        menu_bar_date_icon(style)
+        menu_bar_date_icon(style, &weekdays)
     };
     let menu = Menu::with_items(
         app,
@@ -1118,6 +1234,10 @@ fn setup_macos_menu_bar(app: &mut tauri::App) -> tauri::Result<()> {
             &MenuItem::with_id(app, "quit", "退出", true, None::<&str>)?,
         ],
     )?;
+    app.manage(MacMenuBar {
+        menu: menu.clone(),
+        weekdays: std::sync::Mutex::new(weekdays),
+    });
     let tray = TrayIconBuilder::with_id("calendar-menu-bar")
         .icon(icon)
         .icon_as_template(style == MenuBarStyle::Calendar)
@@ -1127,16 +1247,8 @@ fn setup_macos_menu_bar(app: &mut tauri::App) -> tauri::Result<()> {
                 app.exit(0);
                 return;
             }
-            let ui_event = match event.id().as_ref() {
-                "open-calendar" => None,
-                "settings" => Some("open-settings"),
-                "online-update" => Some("open-update"),
-                "about" => Some("open-about"),
-                _ => return,
-            };
-            show_calendar_below_tray(app);
-            if let Some(ui_event) = ui_event {
-                let _ = app.emit(ui_event, ());
+            if let Some(target) = OpenTarget::from_menu(event.id().as_ref()) {
+                show_calendar_below_tray(app, target);
             }
         })
         .on_tray_icon_event(move |tray, event| {
@@ -1152,10 +1264,7 @@ fn setup_macos_menu_bar(app: &mut tauri::App) -> tauri::Result<()> {
                 if button_state == MouseButtonState::Down {
                     let app = tray.app_handle();
                     match button {
-                        MouseButton::Left => {
-                            toggle_calendar_below_tray(app);
-                            let _ = app.emit("taskbar-calendar-click", ());
-                        }
+                        MouseButton::Left => toggle_calendar_below_tray(app),
                         MouseButton::Right => {
                             // A permanently attached NSMenu intercepts left clicks on the status item.
                             // Attach it only while displaying the native right-click menu.
@@ -1179,30 +1288,7 @@ fn setup_macos_menu_bar(app: &mut tauri::App) -> tauri::Result<()> {
 
     let tray = tray.build(app)?;
     enlarge_menu_bar_icon(&tray)?;
-    let handle = app.handle().clone();
-    std::thread::spawn(move || {
-        let mut date = Local::now().date_naive();
-        loop {
-            std::thread::sleep(std::time::Duration::from_secs(30));
-            let today = Local::now().date_naive();
-            if today != date {
-                date = today;
-                let app = handle.clone();
-                let _ = handle.run_on_main_thread(move || {
-                    let style = app
-                        .state::<AppState>()
-                        .store
-                        .data
-                        .lock()
-                        .expect("store mutex poisoned")
-                        .menu_bar_style;
-                    if style != MenuBarStyle::Calendar {
-                        let _ = update_menu_bar_icon(&app, style);
-                    }
-                });
-            }
-        }
-    });
+    macos_time::observe(app.handle());
     Ok(())
 }
 
@@ -1225,7 +1311,7 @@ fn show_update_panel(app: tauri::AppHandle) -> Result<(), String> {
     restore_windows_calendar_layout(&window, None).map_err(|error| error.to_string())?;
     window.center().map_err(|error| error.to_string())?;
     window.show().map_err(|error| error.to_string())?;
-    let _ = app.emit_to("main", "calendar-opened", ());
+    calendar_opened(&app, OpenTarget::Update);
     window.set_focus().map_err(|error| error.to_string())?;
     Ok(())
 }
@@ -1302,6 +1388,12 @@ fn adjacent_panel_layout(
     )
 }
 
+fn other_aux_panels(label: &str) -> impl Iterator<Item = &'static str> + '_ {
+    PANEL_LABELS
+        .into_iter()
+        .filter(move |&other| other != "main" && other != label)
+}
+
 #[tauri::command]
 async fn open_aux_panel(
     app: tauri::AppHandle,
@@ -1317,7 +1409,10 @@ async fn open_aux_panel(
     };
     let preview = label == "detail" && preview == Some(true);
     let main = app.get_webview_window("main").ok_or("日历窗口不可用")?;
-    if preview && !main.is_visible().map_err(|error| error.to_string())? {
+    // Serialize the hide/create/show sequence across quick successive IPC requests.
+    static OPEN: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let _opening = OPEN.lock().await;
+    if !main.is_visible().map_err(|error| error.to_string())? {
         return Ok(());
     }
     let scale = main.scale_factor().map_err(|error| error.to_string())?;
@@ -1370,16 +1465,17 @@ async fn open_aux_panel(
     if main_target != main_pos {
         main.set_position(main_target).map_err(|error| error.to_string())?;
     }
-    let other_panels: &[&str] = if label == "appearance" {
-        &["detail", "clock"]
-    } else if preview {
-        &["appearance", "clock"]
-    } else {
-        &["appearance"]
-    };
-    for other in other_panels {
+    for other in other_aux_panels(label) {
         if let Some(window) = app.get_webview_window(other) {
-            window.hide().map_err(|error| error.to_string())?;
+            if window.is_visible().map_err(|error| error.to_string())? {
+                // A non-key detail panel needs the main calendar to retain focus.
+                if (preview || (cfg!(target_os = "macos") && label == "detail"))
+                    && window.is_focused().unwrap_or(false)
+                {
+                    main.set_focus().map_err(|error| error.to_string())?;
+                }
+                hide_panel(&window).map_err(|error| error.to_string())?;
+            }
         }
     }
     if let Some(window) = app.get_webview_window(label) {
@@ -1486,10 +1582,13 @@ async fn show_macos_aux_panel(
                             objc2_app_kit::NSWindowOrderingMode::Above,
                         );
                     }
-                    // show() makes the window key; keep the calendar interactive.
-                    (*native).orderFrontRegardless();
+                    // The main panel may have closed during asynchronous WebView creation.
+                    if main.is_visible()? {
+                        // show() makes the window key; keep the calendar interactive.
+                        (*native).orderFrontRegardless();
+                    }
                 }
-            } else {
+            } else if main.is_visible()? {
                 window.show()?;
                 window.set_focus()?;
             }
@@ -1526,7 +1625,7 @@ fn open_detail_settings(
     ).map_err(|error| error.to_string())?;
     if view == "countdown" {
         if let Some(detail) = app.get_webview_window("detail") {
-            detail.hide().map_err(|error| error.to_string())?;
+            hide_panel(&detail).map_err(|error| error.to_string())?;
         }
     }
     Ok(())
@@ -1545,7 +1644,7 @@ fn close_aux_panel(app: tauri::AppHandle, panel: String) -> Result<(), String> {
                 }
             }
         }
-        window.hide().map_err(|error| error.to_string())?;
+        hide_panel(&window).map_err(|error| error.to_string())?;
     }
     Ok(())
 }
@@ -1566,8 +1665,7 @@ pub fn run() {
         let _ = app.run_on_main_thread(move || {
             let mut cursor = POINT::default();
             let _ = unsafe { GetCursorPos(&mut cursor) };
-            show_calendar_at(&panel, cursor.x, cursor.y);
-            let _ = panel.emit("taskbar-calendar-click", ());
+            show_calendar_at(&panel, cursor.x, cursor.y, OpenTarget::Home);
         });
     }));
     builder
@@ -1647,6 +1745,8 @@ pub fn run() {
             menu_bar_style_get,
             #[cfg(target_os = "macos")]
             menu_bar_style_set,
+            #[cfg(target_os = "macos")]
+            menu_bar_labels_set,
             #[cfg(target_os = "macos")]
             macos_glass_enabled,
             quit_app,
@@ -1760,12 +1860,8 @@ pub fn run() {
                         app.exit(0);
                         return;
                     }
-                    let ui_event = match event.id().as_ref() {
-                        "open-calendar" => None,
-                        "settings" => Some("open-settings"),
-                        "online-update" => Some("open-update"),
-                        "about" => Some("open-about"),
-                        _ => return,
+                    let Some(target) = OpenTarget::from_menu(event.id().as_ref()) else {
+                        return;
                     };
                     // Anchor the panel to the monitor the cursor is on instead of
                     // reusing its last position, so opening from the taskbar or the
@@ -1776,12 +1872,7 @@ pub fn run() {
                     } else {
                         (0, 0)
                     };
-                    show_calendar_at(app, x, y);
-                    if let Some(ui_event) = ui_event {
-                        let _ = app.emit(ui_event, ());
-                    } else {
-                        let _ = app.emit("taskbar-calendar-click", ());
-                    }
+                    show_calendar_at(app, x, y, target);
                 });
                 // Initialize the takeover flag before starting the hook thread:
                 // the mouse hook reads TAKEOVER_ENABLED on its first click, and a
@@ -1818,9 +1909,9 @@ pub fn run() {
                 if !launched_at_login || no_entry {
                     let mut cursor = POINT::default();
                     if unsafe { GetCursorPos(&mut cursor) }.is_ok() {
-                        show_calendar_at(app.handle(), cursor.x, cursor.y);
+                        show_calendar_at(app.handle(), cursor.x, cursor.y, OpenTarget::Home);
                     } else {
-                        show_calendar_at(app.handle(), 0, 0);
+                        show_calendar_at(app.handle(), 0, 0, OpenTarget::Home);
                     }
                 }
             }
@@ -1893,7 +1984,7 @@ pub fn run() {
                     });
                 }
                 #[cfg(not(windows))]
-                show_calendar_at(&handle, x as i32, y as i32);
+                show_calendar_at(&handle, x as i32, y as i32, OpenTarget::Home);
             });
 
             // The mouse hook is started after the taskbar-calendar-click /
@@ -1920,7 +2011,7 @@ pub fn run() {
                     api.prevent_close();
                     if window.label() == "main" {
                         hide_main_panel(window.app_handle());
-                    } else if matches!(window.label(), "appearance" | "detail" | "clock") {
+                    } else if PANEL_LABELS.contains(&window.label()) {
                         let _ = close_aux_panel(window.app_handle().clone(), window.label().into());
                     } else {
                         let _ = window.hide();
@@ -2019,7 +2110,7 @@ pub fn run() {
                             if window.label() == "main" {
                                 hide_main_panel(window.app_handle());
                             } else {
-                                let _ = window.hide();
+                                let _ = close_aux_panel(window.app_handle().clone(), window.label().into());
                             }
                         }
                     }
@@ -2033,8 +2124,30 @@ pub fn run() {
 
 #[cfg(test)]
 mod panel_layout_tests {
-    use super::{adjacent_panel_layout, appearance_panel_layout, PANEL_LABELS};
+    use super::{adjacent_panel_layout, appearance_panel_layout, other_aux_panels, OpenTarget, PANEL_LABELS};
     use tauri::{LogicalPosition, LogicalSize};
+
+    #[test]
+    fn native_menu_has_one_destination_per_open() {
+        for (id, payload) in [
+            ("open-calendar", "home"),
+            ("settings", "settings"),
+            ("online-update", "update"),
+            ("about", "about"),
+        ] {
+            let target = OpenTarget::from_menu(id).unwrap();
+            assert_eq!(serde_json::to_value(target).unwrap(), payload);
+        }
+        assert!(OpenTarget::from_menu("quit").is_none());
+    }
+
+    #[test]
+    fn every_aux_panel_replaces_its_siblings_and_preserves_the_main_window() {
+        assert_eq!(other_aux_panels("main").collect::<Vec<_>>(), ["detail", "clock", "appearance"]);
+        assert_eq!(other_aux_panels("detail").collect::<Vec<_>>(), ["clock", "appearance"]);
+        assert_eq!(other_aux_panels("clock").collect::<Vec<_>>(), ["detail", "appearance"]);
+        assert_eq!(other_aux_panels("appearance").collect::<Vec<_>>(), ["detail", "clock"]);
+    }
 
     #[test]
     fn detail_preview_stays_left_without_moving_an_already_fitting_editor() {

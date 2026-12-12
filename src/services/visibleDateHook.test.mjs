@@ -48,7 +48,7 @@ test("non-key native detail shows refresh its date and late StrictMode subscript
   for (const [name, path] of [["react", reactUrl], ["@tauri-apps/api/window", nativeUrl], ["../services/visibleClock", new URL("./visibleClock.ts", import.meta.url).href]]) {
     compiled = compiled.replaceAll(`"${name}"`, JSON.stringify(path));
   }
-  const { useVisibleClock } = await import(url(compiled));
+  const { useVisibleClock, useVisibleDate } = await import(url(compiled));
   const { effects, values } = await import(reactUrl);
   const native = await import(nativeUrl);
   const flush = () => new Promise(setImmediate);
@@ -56,9 +56,13 @@ test("non-key native detail shows refresh its date and late StrictMode subscript
   const firstCleanup = effects[0]();
   firstCleanup();
   const secondCleanup = effects[0]();
+  useVisibleDate("second");
+  const stopSeconds = effects[1]();
   for (const subscription of native.subscriptions) subscription.finish();
   await flush();
-  assert.deepEqual(native.subscriptions.map((item) => item.disposals), [1, 1, 1, 0, 0, 0]);
+  const events = ["focus", "panel-hidden", "system-time-changed", "panel-opened", "detail-date-changed"];
+  assert.deepEqual(native.subscriptions.map((item) => item.name), [...events, ...events]);
+  assert.deepEqual(native.subscriptions.map((item) => item.disposals), [...events.map(() => 1), ...events.map(() => 0)]);
   assert.equal(timers.size, 0);
 
   const today = new Date(2026, 11, 9, 9, 0).getTime();
@@ -68,14 +72,37 @@ test("non-key native detail shows refresh its date and late StrictMode subscript
   native.subscriptions.findLast((item) => item.name === "detail-date-changed").callback();
   await flush();
   assert.equal(document.hidden, true);
-  assert.equal(values[0].getTime(), today);
-  assert.equal(values[1], true);
+  assert.equal(values[1].getTime(), today);
+  assert.equal(values[0], true);
+  assert.equal(values[2].getTime(), today);
   assert.equal(timers.size, 1);
+  assert.equal([...timers.values()][0].delay, 1000);
+  stopSeconds();
+  assert.equal([...timers.values()][0].delay, 15 * 3600000 + 50);
+  const emit = async (name) => {
+    native.subscriptions.findLast((item) => item.name === name).callback();
+    await flush();
+  };
+  native.show(false);
+  await emit("panel-hidden");
+  assert.equal(timers.size, 0);
+  assert.equal(values[0], false);
+  native.show(true);
+  await emit("panel-opened");
+  await emit("panel-hidden"); // Delayed hide signal from before reopening.
+  assert.equal(timers.size, 1);
+  assert.equal(values[0], true);
+  const tomorrow = today + 86400000;
+  t.mock.timers.setTime(tomorrow);
+  await emit("system-time-changed");
+  assert.equal(values[1].getTime(), tomorrow);
+  assert.equal(values[2].getTime(), today);
   secondCleanup();
+  await flush();
   assert.equal(timers.size, 0);
   assert.ok(native.subscriptions.every((item) => item.disposals === 1));
-  t.mock.timers.setTime(today + 86400000);
+  t.mock.timers.setTime(tomorrow + 86400000);
   for (const subscription of native.subscriptions) subscription.callback();
   await flush();
-  assert.equal(values[0].getTime(), today);
+  assert.equal(values[1].getTime(), tomorrow);
 });

@@ -404,8 +404,10 @@ dependencies = [
 name = "calendar-desktop"
 version = "0.2.1"
 dependencies = [
+ "block2",
  "chrono",
  "chrono-tz",
+ "dispatch2",
  "encoding_rs",
  "keyring",
  "objc2",

@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getVersion } from "@tauri-apps/api/app";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { useSettingsStore, syncRuntimePreferences } from "../stores/settingsStore";
 import { useInfoStore } from "../stores/infoStore";
@@ -152,21 +151,14 @@ export function SettingsPanel({
   useEffect(() => {
     if (view !== "modules" || !("__TAURI_INTERNALS__" in window)) return;
     let active = true;
-    let pending = false;
-    const showPreview = async () => {
-      if (!active || pending) return;
-      pending = true;
-      try {
-        await invoke("open_aux_panel", { panel: "detail", date: previewDate, preview: true });
-        if (active) setPreviewFailed(false);
-      } catch (error) {
+    // Every native open now selects a destination. A stale settings screen
+    // must not reopen its preview while that destination is being mounted.
+    void invoke("open_aux_panel", { panel: "detail", date: previewDate, preview: true })
+      .then(() => { if (active) setPreviewFailed(false); })
+      .catch((error) => {
         if (active) { console.error(error); setPreviewFailed(true); }
-      } finally { pending = false; }
-    };
-    // A hidden main window can reopen on this same page without remounting it.
-    const listener = getCurrentWindow().listen("calendar-opened", showPreview);
-    void listener.then(showPreview).catch(console.error);
-    return () => { active = false; void listener.then((stop) => stop()).catch(console.error); };
+      });
+    return () => { active = false; };
   }, [view, previewDate]);
   const [appVer, setAppVer] = useState(appVersion);
   const [appearanceError, setAppearanceError] = useState(false);

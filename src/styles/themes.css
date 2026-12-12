@@ -109,7 +109,6 @@
 /* Resolve the saved accent on the root before shared controls inherit its ink. */
 [data-platform="windows"] body,
 :root[data-color-theme]:where(:not([data-color-theme="classic"])) body { --blue: var(--theme-accent); }
-:root[data-platform="macos"][data-color-theme]:where(:not([data-color-theme="classic"])) { --mac-panel: color-mix(in srgb, var(--surface) 78%, transparent); }
 :root[data-native-glass="true"][data-color-theme]:where(:not([data-color-theme="classic"])) {
   --glass-surface: color-mix(in srgb, var(--surface) 34%, transparent);
   --glass-raised: color-mix(in srgb, var(--surface) 50%, transparent);

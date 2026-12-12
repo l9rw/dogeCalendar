@@ -35,7 +35,8 @@ test("settings synchronize across windows without redundant notifications", asyn
       : import.meta.resolve(specifier);
     compiled = compiled.replaceAll(`"${specifier}"`, JSON.stringify(resolved));
   }
-  const { useSettingsStore, effectiveAppearance, applyAppearance } = await import(`data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`);
+  const storeUrl = `data:text/javascript;base64,${Buffer.from(compiled).toString("base64")}`;
+  const { useSettingsStore, effectiveAppearance, applyAppearance } = await import(storeUrl);
   assert.equal(useSettingsStore.getState().appearance.colorTheme, "classic");
   assert.equal(useSettingsStore.getState().calendar.returnToTodayOnFirstOpen, true);
   useSettingsStore.getState().setTheme("dark");
@@ -386,8 +387,40 @@ test("settings synchronize across windows without redundant notifications", asyn
       for (const palette of colorThemes) {
         for (const key of [`colorTheme.${palette.id}`, `colorTheme.${palette.id}.desc`]) assert.notEqual(t(key), key);
       }
-      for (const key of ["appearance.colorTheme", "appearance.colorTheme.desc", "appearance.default", "appearance.resetPalette", "appearance.livePreview", "appearance.openFailed"]) assert.notEqual(t(key), key);
+      for (const key of ["appearance.colorTheme", "appearance.colorTheme.desc", "appearance.default", "appearance.resetPalette", "appearance.livePreview", "appearance.openFailed", "appearance.glassOpacity.reduced"]) assert.notEqual(t(key), key);
     }
+  });
+
+  await t.test("Reduce Transparency overrides the glass control without overwriting saved opacity", async () => {
+    const { createElement } = await import("react");
+    const { renderToStaticMarkup } = await import("react-dom/server");
+    const source = await readFile(new URL("../components/AppearancePanel.tsx", import.meta.url), "utf8");
+    let panel = ts.transpileModule(source, {
+      compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022, jsx: ts.JsxEmit.ReactJSX },
+    }).outputText;
+    for (const name of ["react", "react/jsx-runtime", "@tauri-apps/api/core", "../data/colors", "../data/i18n"]) {
+      const url = name.startsWith(".") ? new URL(`${name}.ts`, import.meta.url).href : import.meta.resolve(name);
+      panel = panel.replaceAll(`"${name}"`, JSON.stringify(url));
+    }
+    panel = panel.replace('"../stores/settingsStore"', JSON.stringify(storeUrl))
+      .replace('"./StorageNotice"', '"data:text/javascript,export const StorageNotice = () => null"');
+    const { AppearancePanel } = await import(`data:text/javascript;base64,${Buffer.from(panel).toString("base64")}`);
+    const render = (platform, nativeGlass, reduce) => {
+      document.documentElement.dataset = { platform, nativeGlass: String(nativeGlass) };
+      window.matchMedia = (query) => ({ matches: reduce && query === "(prefers-reduced-transparency: reduce)" });
+      return renderToStaticMarkup(createElement(AppearancePanel, { dark: false, onClose() {} }));
+    };
+    const before = saved().appearance.glassOpacity;
+    const regular = render("macos", true, false);
+    assert.match(regular, /id="glass-opacity"/);
+    assert.doesNotMatch(regular, /id="glass-opacity"[^>]*disabled/);
+    const reduced = render("macos", true, true);
+    assert.match(reduced, /id="glass-opacity"[^>]*disabled/);
+    assert.match(reduced, /<output[^>]*>100%<\/output>/);
+    assert.match(reduced, /降低透明度|Reduce Transparency/);
+    assert.equal(render("macos", true, false), regular);
+    assert.equal(saved().appearance.glassOpacity, before);
+    for (const platform of ["macos", "windows"]) assert.doesNotMatch(render(platform, false, true), /id="glass-opacity"/);
   });
 
   await t.test("daily return setting persists, synchronizes and defaults on for old settings", () => {

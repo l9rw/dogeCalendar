@@ -7,6 +7,7 @@ import {
   DEFAULT_LIGHT_BACKGROUND,
   colorThemes,
   accentForeground,
+  accentPalette,
   type ColorThemeId,
 } from "../data/colors";
 import type { Language } from "../data/i18n";
@@ -356,6 +357,10 @@ export function applyAppearance(theme: Theme, systemDark: boolean, appearance: A
   const root = document.documentElement;
   root.dataset.theme = dark ? "dark" : "light";
   root.dataset.colorTheme = appearance.colorTheme;
+  const palette = accentPalette(accent, dark);
+  root.style.setProperty("--accent-ink", palette.ink);
+  root.style.setProperty("--badge-fill", palette.fill);
+  root.style.setProperty("--badge-text", palette.foreground);
   root.style.setProperty("--blue", accent);
   root.style.setProperty("--on-accent", accentForeground(accent));
   root.style.setProperty("--chip-soft", `color-mix(in srgb, ${accent} 14%, transparent)`);

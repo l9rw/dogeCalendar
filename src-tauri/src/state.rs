@@ -75,6 +75,7 @@ pub struct AppState {
     runtime_preferences: Mutex<()>,
     pub weather_task: Arc<WeatherTaskSlot>,
     pub markets: crate::services::markets::MarketRuntime,
+    pub countdown_schedule: crate::services::countdown::ScheduleSignal,
     // Last global-shortcut registration error (None when registered cleanly).
     // Surfaced to the UI so a conflict is visible without disabling the app.
     pub global_shortcut_error: Mutex<Option<String>>,
@@ -107,6 +108,7 @@ impl AppState {
             runtime_preferences: Mutex::new(()),
             weather_task: Arc::new(WeatherTaskSlot::new()),
             markets: crate::services::markets::MarketRuntime::default(),
+            countdown_schedule: crate::services::countdown::ScheduleSignal::default(),
             global_shortcut_error: Mutex::new(None),
             wake_shortcut: crate::wake_shortcut::Runtime::default(),
         }

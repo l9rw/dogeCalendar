@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -90,6 +90,7 @@ pub fn countdown_save(
     let title = title.trim().to_owned();
     if service::save_event(&state.store, id, title, target_at, language,
         lead_seconds.unwrap_or(60), repeat.unwrap_or_default(), missed_policy.unwrap_or_default(), now_seconds())? {
+        state.countdown_schedule.events_changed();
         let _ = app.emit("countdowns-changed", ());
     }
     Ok(())
@@ -104,7 +105,10 @@ pub fn countdown_calendar(state: State<'_, AppState>, start_date: String, end_da
 #[tauri::command]
 pub fn countdown_clear_expired(app: AppHandle, state: State<'_, AppState>) -> Result<usize, String> {
     let removed = service::clear_expired(&state.store, now_seconds())?;
-    if removed > 0 { let _ = app.emit("countdowns-changed", ()); }
+    if removed > 0 {
+        state.countdown_schedule.events_changed();
+        let _ = app.emit("countdowns-changed", ());
+    }
     Ok(removed)
 }
 
@@ -121,6 +125,7 @@ pub fn countdown_delete(
         data.countdowns.retain(|event| event.id != id);
         Ok(())
     })?;
+    state.countdown_schedule.events_changed();
     let _ = app.emit("countdowns-changed", ());
     Ok(())
 }
@@ -533,28 +538,39 @@ pub fn start_scheduler(app: AppHandle, store: Arc<Store>) {
                 eprintln!("calendar: could not reconcile interrupted countdown delivery: {error}")
             }
         }
+        // macOS signals wake and clock changes directly. Other platforms need
+        // a bounded recheck for wall-clock, timezone and sleep changes.
+        let max_wait = Duration::from_secs(if cfg!(target_os = "macos") { 86_400 } else { 30 });
+        let state = app.state::<AppState>();
         let mut scheduler = service::Scheduler::default();
+        let mut retry_delay = Duration::from_secs(1);
         loop {
-            let now = now_seconds();
-            match scheduler.tick(&store, now) {
+            let delay = match scheduler.tick(&store, now_seconds()) {
                 Ok(batch) => {
+                    retry_delay = Duration::from_secs(1);
                     if batch.changed {
                         let _ = app.emit("countdowns-changed", ());
                     }
                     for event in batch.events {
-                        let state = app.state::<AppState>();
                         let snapshot = NotificationWorker {
                             store: store.clone(),
                             network_enabled: state.network_flag(),
                         };
                         dispatch_claimed(app.clone(), snapshot, event);
                     }
+                    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
+                    scheduler.plan_wait(batch.next_due, now, max_wait)
                 }
                 Err(error) => {
-                    eprintln!("calendar: countdown claim could not be persisted: {error}")
+                    eprintln!("calendar: countdown claim could not be persisted: {error}");
+                    let delay = retry_delay;
+                    retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+                    Some(delay)
                 }
+            };
+            if state.countdown_schedule.wait(delay).await {
+                scheduler.invalidate();
             }
-            tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         }
     });
 }

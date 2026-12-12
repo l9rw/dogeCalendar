@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { getCachedHolidayYears } from "./calendarData.ts";
 import { parseCivilDate } from "./dateTools.ts";
-import { formatYearSummary, remainingYearDays, yearSummaryUsesClock } from "./yearSummary.ts";
+import { formatYearSummary, remainingYearDays, yearSummaryInterval } from "./yearSummary.ts";
 
 const date = (value) => parseCivilDate(value);
 
@@ -85,10 +85,11 @@ test("nextEvent works in the preview and footer without expanding tokens in a ti
   const value = "Trip {days} $&";
   assert.equal(formatYearSummary("{nextEvent} / {days} / {nextEvent}", date("2026-12-01"), counts, "en-US", "Unavailable", value), `${value} / 49 / ${value}`);
   assert.equal(formatYearSummary("{nextEvent}", date("2026-12-01"), counts, "en-US", "Unavailable", "No upcoming countdowns"), "No upcoming countdowns");
-  assert.equal(yearSummaryUsesClock("{nextEvent}"), false);
+  assert.equal(yearSummaryInterval("{nextEvent}"), "day");
 });
 
-test("only templates with clock parameters need second-level updates", () => {
-  for (const value of ["Fixed text", "{days}", "{date:yyyy-MM-dd}", "HH:mm:ss", "{date:[Today is] yyyy-MM-dd}"]) assert.equal(yearSummaryUsesClock(value), false);
-  for (const value of ["{time:HH:mm:ss}", "{date:yyyy-MM-dd HH:mm}", "{time:A}"]) assert.equal(yearSummaryUsesClock(value), true);
+test("templates follow their fastest time token, ignoring literals and unknown fields", () => {
+  for (const value of ["Fixed text", "{days}", "{date:yyyy-MM-dd}", "HH:mm:ss", "{date:[Today is] yyyy-MM-dd}", "{other:s}"]) assert.equal(yearSummaryInterval(value), "day");
+  for (const value of ["{time:HH:mm}", "{date:yyyy-MM-dd HH:mm}", "{time:A}", "{time:[seconds] mm}"]) assert.equal(yearSummaryInterval(value), "minute");
+  for (const value of ["{time:HH:mm:ss}", "{time:h:mm} {date:s}", "{time:ss} {time:m}"]) assert.equal(yearSummaryInterval(value), "second");
 });

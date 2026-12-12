@@ -1,9 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
-import { startVisibleClock } from "./services/visibleClock";
-import { createDailyCalendarOpenHandler } from "./services/dailyCalendarOpen";
+import { createDailyCalendarOpenHandler, openDestination, type OpenTarget } from "./services/dailyCalendarOpen";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { fetchHolidayYear, getCalendarMeta, dateKey, getCachedHolidayYears, cancelHolidayRequests, getHolidayCountdown, type HolidayYear } from "./services/calendarData";
 import type { Huangli } from "./services/huangli";
@@ -15,7 +13,7 @@ import {
   resolveLanguage,
   type Theme,
 } from "./stores/settingsStore";
-import { translator } from "./data/i18n";
+import { translator, menuBarLabels } from "./data/i18n";
 import { HeaderWeather, WeatherCard } from "./components/WeatherCard";
 import { WorldClockStrip } from "./components/WorldClockStrip";
 import { SettingsPanel } from "./components/SettingsPanel";
@@ -140,37 +138,7 @@ function buildMonth(
 function CurrentDateTime() {
   const language = useSettingsStore((state) => state.language);
   const { t, inChinese } = useMemo(() => translator(language), [language]);
-  const [current, setCurrent] = useState(() => new Date());
-
-  useEffect(() => {
-    const nativeWindow = "__TAURI_INTERNALS__" in window ? getCurrentWindow() : null;
-    const clock = startVisibleClock({
-      // AppKit can show the panel without updating WKWebView document.hidden.
-      isVisible: () => nativeWindow ? nativeWindow.isVisible() : !document.hidden,
-      update: setCurrent,
-      schedule: (callback, delay) => window.setTimeout(callback, delay),
-      cancel: (timer) => window.clearTimeout(timer),
-      onError: console.error,
-    });
-    const refresh = () => { void clock.refresh(); };
-    let disposed = false;
-    let unlisten: (() => void) | undefined;
-    if (nativeWindow) {
-      void nativeWindow.onFocusChanged(refresh).then((dispose) => {
-        if (disposed) dispose();
-        else { unlisten = dispose; refresh(); }
-      }).catch(console.error);
-    }
-    document.addEventListener("visibilitychange", refresh);
-    window.addEventListener("focus", refresh);
-    return () => {
-      disposed = true;
-      clock.dispose();
-      unlisten?.();
-      document.removeEventListener("visibilitychange", refresh);
-      window.removeEventListener("focus", refresh);
-    };
-  }, []);
+  const current = useVisibleDate("second");
 
   const time = [current.getHours(), current.getMinutes(), current.getSeconds()]
     .map((part) => String(part).padStart(2, "0")).join(":");
@@ -393,6 +361,12 @@ function CalendarApp() {
   const markedDates = useMemo(() => new Set(countdowns?.data?.occurrences.map((item) => dateKey(new Date(item.target_at * 1000)))), [countdowns?.data]);
   const nextEvent = countdowns?.data?.next;
   const nextEventDate = nextEvent ? new Date(nextEvent.target_at * 1000) : null;
+  useEffect(() => {
+    if (isMac && "__TAURI_INTERNALS__" in window) {
+      void invoke("menu_bar_labels_set", { labels: menuBarLabels(inChinese ? "zh_CN" : "en_US") }).catch(console.error);
+    }
+  }, [isMac, inChinese]);
+
   const nextEventText = nextEvent ? nextCountdownText(nextEvent, parseDetailDate(today), inChinese ? "zh-CN" : "en-US", t)
     : t(countdowns?.failed ? "countdown.loadFailed" : !countdowns?.data && "__TAURI_INTERNALS__" in window ? "countdown.loading" : "countdown.noNext");
   useEffect(() => {
@@ -409,27 +383,37 @@ function CalendarApp() {
         setShowDateJump(false);
       },
     });
-    const onOpen = () => {
+    const onOpen = (target: OpenTarget) => {
       if (!active) return;
       handleOpen();
-      // Read the current persisted choice, not the value captured at startup.
-      if (useSettingsStore.getState().marketPinned) {
-        setShowSettings(false);
-        setShowToolbarMenu(false);
-        setShowDateJump(false);
-        setInfoPanel("markets");
+      setShowToolbarMenu(false);
+      setShowDateJump(false);
+      const destination = openDestination(target, useSettingsStore.getState().marketPinned);
+      if (destination === "settings" || destination === "update") {
+        // Reopen at the requested page even if the last settings subpage is still mounted.
+        setDetailRequest(({ seq }) => ({ seq: seq + 1 }));
+        if (destination === "update") void checkUpdates();
+        else openSettings();
+      } else if (destination === "about") {
+        showAbout();
       } else {
-        setInfoPanel((current) => current === "markets" ? null : current);
+        setShowSettings(false);
+        setInfoPanel(destination === "markets" ? "markets" : null);
       }
     };
     const nativeWindow = "__TAURI_INTERNALS__" in window ? getCurrentWindow() : null;
-    const onVisibility = () => { if (!document.hidden) onOpen(); };
+    const onVisibility = () => { if (!document.hidden) handleOpen(); };
     if (nativeWindow) {
-      void nativeWindow.listen("calendar-opened", onOpen).then(async (dispose) => {
+      let receivedOpen = false;
+      void nativeWindow.listen<OpenTarget>("calendar-opened", ({ payload }) => {
+        receivedOpen = true;
+        onOpen(payload);
+      }).then(async (dispose) => {
         if (!active) { dispose(); return; }
         unlisten = dispose;
-        // The initial native show may precede listener registration.
-        if (await nativeWindow.isVisible()) onOpen();
+        // The initial native show may precede listener registration. Never let a
+        // delayed visibility query overwrite a specific native menu destination.
+        if (await nativeWindow.isVisible() && !receivedOpen) onOpen("home");
       }).catch(console.error);
     } else {
       onVisibility();
@@ -623,8 +607,10 @@ function CalendarApp() {
 
   useEffect(() => {
     if (!("__TAURI_INTERNALS__" in window)) return;
-    const listeners = [
-      getCurrentWindow().listen<{ view: string; date: string | null }>("detail-settings-requested", ({ payload }) => {
+    let active = true;
+    const listener = getCurrentWindow().listen<{ view: string; date: string | null }>(
+      "detail-settings-requested", ({ payload }) => {
+        if (!active) return;
         if (payload.view !== "modules" && payload.view !== "countdown") return;
         const date = payload.date && parseCivilDate(payload.date) ? payload.date : undefined;
         setDetailRequest((request) => ({ seq: request.seq + 1, date }));
@@ -633,27 +619,11 @@ function CalendarApp() {
         setShowDateJump(false);
         setSettingsView(payload.view);
         setShowSettings(true);
-      }),
-      listen("taskbar-calendar-click", () => {
-        setShowSettings(false);
-        setInfoPanel(useSettingsStore.getState().marketPinned ? "markets" : null);
-      }),
-      listen("open-settings", () => {
-      openSettings();
-      }),
-      listen("open-update", () => {
-      void checkUpdates();
-      }),
-      listen("open-about", () => {
-      showAbout();
-      }),
-    ];
+      },
+    );
     return () => {
-      void Promise.allSettled(listeners).then((results) => {
-        results.forEach((result) => {
-          if (result.status === "fulfilled") result.value();
-        });
-      });
+      active = false;
+      void listener.then((dispose) => dispose()).catch(console.error);
     };
   }, []);
 
@@ -760,8 +730,8 @@ function CalendarApp() {
             <button
               className="toolbar-icon toolbar-menu-toggle"
               ref={toolbarToggle}
-              aria-label={t("menu.about")}
-              title={t("menu.about")}
+              aria-label={t("menu.more")}
+              title={t("menu.more")}
               aria-haspopup="menu"
               aria-expanded={showToolbarMenu}
               aria-controls={showToolbarMenu ? "calendar-toolbar-menu" : undefined}

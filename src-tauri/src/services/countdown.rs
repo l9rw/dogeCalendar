@@ -367,42 +367,114 @@ fn processed_at(event: &CountdownRecord) -> Option<i64> {
     event.last_processed_at.or_else(|| event.reminded_at.map(|_| event.target_at))
 }
 
+/// A single consumer reads the latest store snapshot. notify_one retains a permit
+/// for edits arriving between a scan and the next wait, even with an empty queue.
+#[derive(Default)]
+pub struct ScheduleSignal {
+    changed: tokio::sync::Notify,
+}
+
+impl ScheduleSignal {
+    pub fn events_changed(&self) {
+        self.changed.notify_one();
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn clock_changed(&self) {
+        self.changed.notify_one();
+    }
+
+    pub async fn wait(&self, delay: Option<Duration>) -> bool {
+        if let Some(delay) = delay {
+            tokio::select! {
+                biased;
+                _ = self.changed.notified() => true,
+                _ = tokio::time::sleep(delay) => false,
+            }
+        } else {
+            self.changed.notified().await;
+            true
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct Scheduler {
     cache: HashMap<String, (u64, Option<i64>, Option<i64>)>,
     last_tick: Option<i64>,
     cache_refreshed_at: Option<i64>,
+    expected_wake: Option<i64>,
 }
 
 pub struct ClaimBatch {
     pub events: Vec<CountdownRecord>,
     pub changed: bool,
+    pub next_due: Option<i64>,
 }
 
 impl Scheduler {
+    pub fn invalidate(&mut self) {
+        self.cache_refreshed_at = None;
+    }
+
+    /// Plan against wall time, including the fractional second, after dispatch.
+    /// Only excess lateness counts as a suspension during an intentional long wait.
+    pub fn plan_wait(
+        &mut self,
+        next_due: Option<i64>,
+        now: Duration,
+        max_wait: Duration,
+    ) -> Option<Duration> {
+        self.expected_wake = None;
+        let due = next_due?;
+        let remaining = Duration::from_secs(due.max(0) as u64).saturating_sub(now);
+        let delay = if remaining.is_zero() {
+            // Overlapping lead windows may already have a second occurrence due.
+            Duration::from_millis(500)
+        } else {
+            remaining.min(max_wait)
+        };
+        let deadline = due.max(self.last_tick.unwrap_or(due));
+        self.expected_wake = Some(deadline.min(now.saturating_add(delay).as_secs() as i64));
+        Some(delay)
+    }
+
     pub fn tick(&mut self, store: &Store, now: i64) -> Result<ClaimBatch, String> {
-        let interrupted = self.last_tick.is_none_or(|last| now < last || now.saturating_sub(last) > 2);
-        // Rebuild after clock jumps/suspension and at most once per minute otherwise.
-        // This also bounds timezone-rule changes without converting every event each poll.
+        // Keep the intended deadline for a retry if persisting this batch fails.
+        let expected = self.expected_wake;
+        let interrupted = self.last_tick.is_none_or(|last| {
+            now < last || now.saturating_sub(expected.unwrap_or(last)) > 2
+        });
         if interrupted || self.cache_refreshed_at.is_none_or(|last| now.saturating_sub(last) >= 60) {
             self.cache.clear();
             self.cache_refreshed_at = Some(now);
         }
         let mut updates = Vec::new();
+        let mut next_due: Option<i64> = None;
+        let mut schedule = |due: i64| next_due = Some(next_due.map_or(due, |next| next.min(due)));
         {
             let data = store.data.lock().map_err(|_| "Store unavailable")?;
-            self.cache.retain(|id, _| data.countdowns.iter().any(|event| &event.id == id));
+            // Edits invalidate the entire cache. Also bound it during concurrent edits.
+            if self.cache.len() != data.countdowns.len() { self.cache.clear(); }
             for event in &data.countdowns {
                 let processed = processed_at(event);
                 let entry = self.cache.entry(event.id.clone()).or_insert((u64::MAX, None, None));
                 if entry.0 != event.generation || entry.1 != processed {
-                    let cursor = processed.map_or(event.scheduled_from, |at| at.saturating_add(1));
+                    let cursor = processed.map_or(event.scheduled_from, |at| at.saturating_add(1).max(event.scheduled_from));
                     *entry = (event.generation, processed,
                         next_occurrence(event.target_at, event.repeat, cursor));
                 }
                 let Some(mut at) = entry.2 else { continue; };
                 let due = at.saturating_sub(event.lead_seconds);
-                if due > now { continue; }
+                if due > now {
+                    schedule(due);
+                    continue;
+                }
+                // A timezone change can move a reminder before the previous deadline.
+                // Overlapping leads already due on the previous scan are still on time.
+                let interrupted = interrupted || self.last_tick.is_some_and(|last| {
+                    now.saturating_sub(due.max(last).max(event.scheduled_from)) > 2
+                });
                 // Overlapping lead windows must not skip the first imminent occurrence.
                 // Only a genuine interruption coalesces an overdue backlog to its latest item.
                 if interrupted && now > due && (event.scheduled_from < due || now > at) {
@@ -417,9 +489,10 @@ impl Scheduler {
         }
         if updates.is_empty() {
             self.last_tick = Some(now);
-            return Ok(ClaimBatch { events: Vec::new(), changed: false });
+            self.expected_wake = None;
+            return Ok(ClaimBatch { events: Vec::new(), changed: false, next_due });
         }
-        let batch = store.transaction(|data| {
+        let (events, changed) = store.transaction(|data| {
             let config = data.notification_config.clone();
             let mut events = Vec::new();
             let mut changed = false;
@@ -432,6 +505,11 @@ impl Scheduler {
                 event.reminded_at = None;
                 event.delivery_results.clear();
                 changed = true;
+                if event.repeat != Repeat::None {
+                    if let Some(next) = next_occurrence(event.target_at, event.repeat, at.saturating_add(1)) {
+                        schedule(next.saturating_sub(event.lead_seconds));
+                    }
+                }
                 if *missed && event.missed_policy == MissedPolicy::Silent { continue; }
                 event.reminded_at = Some(now);
                 event.delivery_results.push(DeliveryResult { channel: "system".into(), status: "pending".into() });
@@ -443,10 +521,11 @@ impl Scheduler {
                 }
                 events.push(event.clone());
             }
-            Ok(ClaimBatch { events, changed })
+            Ok((events, changed))
         })?;
         self.last_tick = Some(now);
-        Ok(batch)
+        self.expected_wake = None;
+        Ok(ClaimBatch { events, changed, next_due })
     }
 }
 
@@ -573,7 +652,6 @@ mod tests {
     use std::io::{Read, Write};
     use std::net::TcpListener;
     use std::path::PathBuf;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     // Only the destination is injected: exercise the same POST, bounded read and
     // acceptance path used by send_bark, without TLS fixtures or real providers.
@@ -686,14 +764,8 @@ mod tests {
     }
 
     fn temp_store() -> (Store, PathBuf) {
-        let dir = std::env::temp_dir().join(format!(
-            "countdown-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        // Parallel macOS tests can observe the same wall-clock timestamp.
+        let dir = std::env::temp_dir().join(format!("countdown-test-{}", uuid::Uuid::new_v4()));
         (Store::open(dir.clone()), dir)
     }
 
@@ -864,6 +936,122 @@ mod tests {
         store.data.lock().unwrap().countdowns.last().unwrap().id.clone()
     }
 
+    #[tokio::test]
+    async fn scheduler_wait_remembers_changes_even_between_scan_and_wait() {
+        let signal = ScheduleSignal::default();
+        let limit = Duration::from_secs(1);
+        signal.events_changed();
+        signal.events_changed();
+        assert!(tokio::time::timeout(limit, signal.wait(None)).await.unwrap());
+        // Multiple edits share one permit. The next wait reaches its timer.
+        assert!(!signal.wait(Some(Duration::from_millis(1))).await);
+        let wait = signal.wait(Some(Duration::from_secs(3600)));
+        tokio::pin!(wait);
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("unexpected scheduler wake"),
+            _ = std::future::ready(()) => {}
+        }
+        #[cfg(target_os = "macos")]
+        signal.clock_changed();
+        #[cfg(not(target_os = "macos"))]
+        signal.events_changed();
+        assert!(tokio::time::timeout(limit, wait).await.unwrap());
+    }
+
+    #[test]
+    fn empty_and_finished_queues_park_until_edited() {
+        let (store, dir) = temp_store();
+        let mut scheduler = Scheduler::default();
+        let initial = scheduler.tick(&store, 1000).unwrap();
+        assert_eq!(initial.next_due, None);
+        assert_eq!(scheduler.plan_wait(initial.next_due, Duration::from_secs(1000), Duration::from_secs(30)), None);
+        let id = add_event(&store, 5000, 60, Repeat::None, MissedPolicy::Silent, 1100);
+        scheduler.invalidate();
+        assert_eq!(scheduler.tick(&store, 1100).unwrap().next_due, Some(4940));
+        add_event(&store, 4000, 0, Repeat::None, MissedPolicy::Silent, 1200);
+        scheduler.invalidate();
+        assert_eq!(scheduler.tick(&store, 1200).unwrap().next_due, Some(4000));
+        save_event(&store, Some(id.clone()), "Earlier".into(), 3000, "en".into(),
+            300, Repeat::None, MissedPolicy::Silent, 1300).unwrap();
+        scheduler.invalidate();
+        assert_eq!(scheduler.tick(&store, 1300).unwrap().next_due, Some(2700));
+        store.transaction(|data| {
+            data.countdowns.retain(|event| event.id != id);
+            Ok(())
+        }).unwrap();
+        scheduler.invalidate();
+        assert_eq!(scheduler.tick(&store, 1400).unwrap().next_due, Some(4000));
+        let finished = scheduler.tick(&store, 4000).unwrap();
+        assert_eq!(finished.events.len(), 1);
+        assert_eq!(finished.next_due, None);
+        assert_eq!(scheduler.tick(&store, 4001).unwrap().next_due, None);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn planned_long_wait_accounts_for_fractional_time_jitter_and_recurrence() {
+        let (store, dir) = temp_store();
+        let seed = Local.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).single().unwrap().timestamp();
+        let due = seed - 60;
+        add_event(&store, seed, 60, Repeat::Daily, MissedPolicy::Silent, seed - 3600);
+        let mut scheduler = Scheduler::default();
+        let initial = scheduler.tick(&store, due - 1800).unwrap();
+        let clock = Duration::from_secs((due - 1800) as u64) + Duration::from_millis(250);
+        assert_eq!(scheduler.plan_wait(initial.next_due, clock, Duration::from_secs(86400)),
+            Some(Duration::from_millis(1_799_750)));
+        // A coalesced day-change or wake notification need not imply a missed event.
+        scheduler.invalidate();
+        let batch = scheduler.tick(&store, due + 1).unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert!(!batch.events[0].missed);
+        let next = next_occurrence(seed, Repeat::Daily, seed + 1).unwrap();
+        assert_eq!(batch.next_due, Some(next - 60));
+        let cap = Duration::from_secs(30);
+        assert_eq!(scheduler.plan_wait(batch.next_due, Duration::from_secs((due + 1) as u64), cap), Some(cap));
+        assert_eq!(scheduler.tick(&store, due + 31).unwrap().next_due, batch.next_due);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn late_wake_applies_missed_policy_and_rearms_even_after_silent_claim() {
+        let (store, dir) = temp_store();
+        let seed = Local.with_ymd_and_hms(2026, 12, 1, 12, 0, 0).single().unwrap().timestamp();
+        for policy in [MissedPolicy::Silent, MissedPolicy::Once] {
+            add_event(&store, seed, 0, Repeat::Daily, policy, seed - 3600);
+        }
+        let mut scheduler = Scheduler::default();
+        let initial = scheduler.tick(&store, seed - 3600).unwrap();
+        scheduler.plan_wait(initial.next_due, Duration::from_secs((seed - 3600) as u64), Duration::from_secs(86400));
+        scheduler.invalidate();
+        let wake = seed + 3 * 86400 + 120;
+        let batch = scheduler.tick(&store, wake).unwrap();
+        assert_eq!(batch.events.len(), 1);
+        assert!(store.data.lock().unwrap().countdowns.iter().all(|event| event.missed));
+        assert_eq!(batch.next_due, next_occurrence(seed, Repeat::Daily, wake));
+        assert!(!scheduler.tick(&store, wake + 1).unwrap().changed);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn clock_change_rechecks_a_cached_deadline_before_its_old_timer() {
+        let (store, dir) = temp_store();
+        let id = add_event(&store, 1060, 60, Repeat::Daily, MissedPolicy::Silent, 900);
+        let mut scheduler = Scheduler::default();
+        let initial = scheduler.tick(&store, 990).unwrap();
+        assert_eq!(initial.next_due, Some(1000));
+        // Simulate an old timezone that placed the same occurrence one hour later.
+        scheduler.cache.get_mut(&id).unwrap().2 = Some(4660);
+        scheduler.plan_wait(Some(4600), Duration::from_secs(990), Duration::from_secs(86400));
+        scheduler.invalidate();
+        let batch = scheduler.tick(&store, 1020).unwrap();
+        assert!(batch.changed);
+        assert!(batch.events.is_empty());
+        assert!(store.data.lock().unwrap().countdowns[0].missed);
+        assert_eq!(batch.next_due, next_occurrence(1060, Repeat::Daily, 1061).map(|at| at - 60));
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn migration_defaults_old_reminded_events_and_round_trips_new_fields() {
         let old: CountdownRecord = serde_json::from_str(r#"{"id":"old","title":"Old","target_at":1060,"language":"en","reminded_at":1000}"#).unwrap();
@@ -979,6 +1167,8 @@ mod tests {
         let mut scheduler = Scheduler::default();
         let initial = scheduler.tick(&store, seed).unwrap();
         assert_eq!(initial.events[0].last_processed_at, Some(seed));
+        assert_eq!(scheduler.plan_wait(initial.next_due, Duration::from_secs(seed as u64), Duration::from_secs(86400)),
+            Some(Duration::from_millis(500)));
         let next = scheduler.tick(&store, seed + 1).unwrap();
         assert_eq!(next.events[0].last_processed_at, Some(tomorrow));
         assert!(!next.events[0].missed);
@@ -1092,10 +1282,12 @@ mod tests {
         std::fs::remove_file(&main).unwrap();
         std::fs::create_dir(&main).unwrap();
         let mut scheduler = Scheduler::default();
+        let initial = scheduler.tick(&store, 900).unwrap();
+        scheduler.plan_wait(initial.next_due, Duration::from_secs(900), Duration::from_secs(86400));
         assert!(scheduler.tick(&store, 1000).is_err());
         assert!(store.data.lock().unwrap().countdowns[0].last_processed_at.is_none());
         std::fs::remove_dir(&main).unwrap();
-        assert_eq!(scheduler.tick(&store, 1000).unwrap().events.len(), 1);
+        assert_eq!(scheduler.tick(&store, 1001).unwrap().events.len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
