@@ -803,6 +803,8 @@ fn configure_macos_panel(window: &tauri::WebviewWindow) -> tauri::Result<()> {
     use objc2_app_kit::{NSPopUpMenuWindowLevel, NSWindow, NSWindowCollectionBehavior};
     use objc2_foundation::NSProcessInfo;
 
+    const PANEL_RADIUS: f64 = 16.0;
+
     if macos_glass_available() {
         use objc2::MainThreadMarker;
         use objc2_app_kit::{NSAutoresizingMaskOptions, NSGlassEffectView, NSGlassEffectViewStyle};
@@ -819,17 +821,23 @@ fn configure_macos_panel(window: &tauri::WebviewWindow) -> tauri::Result<()> {
                     NSAutoresizingMaskOptions::ViewWidthSizable
                         | NSAutoresizingMaskOptions::ViewHeightSizable,
                 );
-                glass.setCornerRadius(16.0);
+                glass.setCornerRadius(PANEL_RADIUS);
                 glass.setStyle(NSGlassEffectViewStyle::Regular);
                 glass.setContentView(Some(&content));
                 native.setContentView(Some(&glass));
+                // Clip the backing layer so the key window's shadow follows the glass corners.
+                glass.setWantsLayer(true);
+                if let Some(layer) = glass.layer() {
+                    layer.setCornerRadius(PANEL_RADIUS);
+                    layer.setMasksToBounds(true);
+                }
             }
         }
     } else {
         window.set_effects(
             EffectsBuilder::new()
                 .effect(Effect::Menu)
-                .radius(16.0)
+                .radius(PANEL_RADIUS)
                 .build(),
         )?;
     }

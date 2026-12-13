@@ -2,6 +2,21 @@
 
 [简体中文](./CHANGELOG.zh-CN.md)
 
+## 0.2.3 - 2026-12-13
+
+### Desktop
+
+- Give today keyboard focus when the app starts in month view. Changing months or reopening the panel leaves focus where you put it.
+- On macOS 26 and later, clip native glass panels so window shadows follow their rounded corners.
+- Move website assets out of the desktop app to reduce installer size.
+
+### Website
+
+- Explore the [redesigned website](https://l9rw.github.io/dogeCalendar/) in English or Chinese and try the interactive calendar from the Windows taskbar or macOS menu bar.
+- Watch the new 4K film in light or dark mode to see platform settings and how to add stocks to a watchlist. It plays muted once on the first visit, then returns to the opening frame. You can replay it or watch with sound.
+
+[Full Changelog](https://github.com/l9rw/dogeCalendar/compare/v0.2.2...v0.2.3)
+
 ## 0.2.2 - 2026-12-12
 
 ### Performance

@@ -4,7 +4,11 @@ on:
   push:
     branches: [main]
     paths:
-      - 'public/**'
+      - 'pages/**'
+      - 'src/data/holidayOverrides.ts'
+      - 'src/services/calendarData.ts'
+      - 'src/services/dateTools.ts'
+      - 'package*.json'
       - '.github/workflows/pages.yml'
   workflow_dispatch:
 
@@ -25,11 +29,12 @@ jobs:
       url: ${{ steps.deployment.outputs.page_url }}
     steps:
       - uses: actions/checkout@v4
-      - name: Prepare site
-        run: |
-          mkdir site
-          cp -R public/. site/
-          mv site/landing.html site/index.html
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: npm
+      - run: npm ci
+      - run: npm run build:pages
       - name: Add Google Search Console verification
         if: ${{ vars.GOOGLE_SITE_VERIFICATION != '' }}
         env:
@@ -41,14 +46,14 @@ jobs:
           if (!/^[A-Za-z0-9_-]+$/.test(token)) {
             throw new Error('GOOGLE_SITE_VERIFICATION must contain only the Google HTML tag content value.');
           }
-          const path = 'site/index.html';
+          const path = 'pages/dist/index.html';
           const html = readFileSync(path, 'utf8');
           writeFileSync(path, html.replace('</head>', `    <meta name="google-site-verification" content="${token}" />\n  </head>`));
           NODE
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
-          path: site
+          path: pages/dist
       - name: Deploy to GitHub Pages
         id: deployment
         uses: actions/deploy-pages@v4

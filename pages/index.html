@@ -1,0 +1,257 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="theme-color" content="#ffffff" />
+    <meta name="description" content="dogeCalendar 是适用于 Windows 和 macOS 的免费开源桌面日历。点开任务栏时钟或菜单栏，离线查农历、看调休、算工作日，给生日设倒计时。联网后还能查看自选行情。" />
+    <meta name="robots" content="index, follow, max-image-preview:large" />
+    <link rel="canonical" href="https://l9rw.github.io/dogeCalendar/" />
+    <link rel="sitemap" type="application/xml" href="https://l9rw.github.io/dogeCalendar/sitemap.xml" />
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="dogeCalendar" />
+    <meta property="og:url" content="https://l9rw.github.io/dogeCalendar/" />
+    <meta property="og:locale" content="zh_CN" />
+    <meta property="og:title" content="dogeCalendar - Windows / macOS 开源桌面日历下载" />
+    <meta property="og:description" content="dogeCalendar 是适用于 Windows 和 macOS 的免费开源桌面日历。点开任务栏时钟或菜单栏，离线查农历、看调休、算工作日，给生日设倒计时。联网后还能查看自选行情。" />
+    <meta property="og:image" content="https://l9rw.github.io/dogeCalendar/poster.jpg" />
+    <meta property="og:image:alt" content="dogeCalendar 桌面日历宣传片封面" />
+    <meta property="og:video" content="https://l9rw.github.io/dogeCalendar/dogeCalendar.mp4" />
+    <meta property="og:video:type" content="video/mp4" />
+    <meta property="og:video:width" content="1920" />
+    <meta property="og:video:height" content="1080" />
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="dogeCalendar - Windows / macOS 开源桌面日历下载" />
+    <meta name="twitter:description" content="dogeCalendar 是适用于 Windows 和 macOS 的免费开源桌面日历。点开任务栏时钟或菜单栏，离线查农历、看调休、算工作日，给生日设倒计时。联网后还能查看自选行情。" />
+    <meta name="twitter:image" content="https://l9rw.github.io/dogeCalendar/poster.jpg" />
+    <meta name="twitter:image:alt" content="dogeCalendar 桌面日历宣传片封面" />
+    <link rel="icon" type="image/png" href="/icon.png" />
+    <title>dogeCalendar - Windows / macOS 开源桌面日历下载</title>
+    <script id="site-schema" type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@graph": [
+          {
+            "@type": "WebSite",
+            "@id": "https://l9rw.github.io/dogeCalendar/#website",
+            "url": "https://l9rw.github.io/dogeCalendar/",
+            "name": "dogeCalendar",
+            "inLanguage": ["zh-CN", "en"]
+          },
+          {
+            "@type": "SoftwareApplication",
+            "@id": "https://l9rw.github.io/dogeCalendar/#application",
+            "name": "dogeCalendar",
+            "url": "https://l9rw.github.io/dogeCalendar/",
+            "description": "dogeCalendar 是适用于 Windows 和 macOS 的免费开源桌面日历。点开任务栏时钟或菜单栏，离线查农历、看调休、算工作日，给生日设倒计时。联网后还能查看自选行情。",
+            "applicationCategory": "UtilitiesApplication",
+            "operatingSystem": ["Windows", "macOS"],
+            "inLanguage": ["zh-CN", "en"],
+            "downloadUrl": "https://github.com/l9rw/dogeCalendar/releases/latest",
+            "sameAs": "https://github.com/l9rw/dogeCalendar",
+            "image": "https://l9rw.github.io/dogeCalendar/icon.png",
+            "screenshot": "https://l9rw.github.io/dogeCalendar/windows-app.png",
+            "featureList": ["全局快捷键", "月视图与年视图", "公农历互查", "节气与调休", "日期差与工作日计算", "个人倒计时", "天气预报", "世界时钟", "自选行情", "自定义日期详情", "Windows 系统短日期格式", "macOS 菜单栏图标样式"],
+            "video": {
+              "@type": "VideoObject",
+              "name": "dogeCalendar 桌面日历宣传片",
+              "description": "调整 Windows 系统短日期格式，在 macOS 菜单栏同时显示星期和日期，再把贵州茅台加入自选并筛选 A 股。",
+              "duration": "PT16S",
+              "thumbnailUrl": "https://l9rw.github.io/dogeCalendar/poster.jpg",
+              "contentUrl": "https://l9rw.github.io/dogeCalendar/dogeCalendar.mp4",
+              "inLanguage": "zh-CN",
+              "subtitleLanguage": "en"
+            }
+          }
+        ]
+      }
+    </script>
+    <script>
+      try {
+        const savedTheme = localStorage.getItem("dogeCalendar-landing-theme");
+        document.documentElement.dataset.theme = savedTheme === "dark" || savedTheme === "light"
+          ? savedTheme
+          : window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      } catch {
+        document.documentElement.dataset.theme = window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+      }
+    </script>
+    <link rel="stylesheet" href="./style.css" />
+    <script type="module" src="./main.js"></script>
+  </head>
+  <body id="top">
+    <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+      <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .9a11.1 11.1 0 0 0-3.51 21.63c.56.1.76-.24.76-.54v-2.1c-3.1.68-3.75-1.32-3.75-1.32-.5-1.27-1.23-1.61-1.23-1.61-1.01-.69.08-.67.08-.67 1.12.08 1.7 1.15 1.7 1.15 1 .1.77 2.09 3.21 1.49.1-.72.39-1.22.71-1.5-2.47-.28-5.07-1.24-5.07-5.49 0-1.21.43-2.2 1.14-2.98-.11-.28-.5-1.41.11-2.94 0 0 .93-.3 3.05 1.14a10.6 10.6 0 0 1 5.56 0c2.12-1.44 3.04-1.14 3.04-1.14.61 1.53.23 2.66.12 2.94.71.78 1.13 1.77 1.13 2.98 0 4.26-2.6 5.2-5.08 5.48.4.35.76 1.02.76 2.06v3.05c0 .3.2.65.77.54A11.1 11.1 0 0 0 12 .9Z"/></symbol>
+      <symbol id="apple" viewBox="3 2 17 17"><path fill="currentColor" stroke="none" d="M17.6 12.9c0-2.1 1.7-3.1 1.8-3.2-1-1.5-2.4-1.7-2.9-1.8-1.2-.1-2.3.7-2.9.7-.6 0-1.5-.7-2.5-.7-1.3 0-2.6.8-3.3 1.9-1.4 2.4-.4 5.8 1 7.8.7 1 1.4 2.1 2.4 2.1.9 0 1.3-.6 2.5-.6s1.5.6 2.5.6 1.7-1 2.4-2c.8-1.1 1.1-2.2 1.1-2.3-.1 0-2.1-.8-2.1-2.5Zm-2.1-6.1c.6-.7 1-1.6.9-2.6-.8 0-1.8.5-2.4 1.2-.5.6-1 1.6-.9 2.5.9.1 1.8-.4 2.4-1.1Z"/></symbol>
+      <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M2 2h9v9H2zM13 2h9v9h-9zM2 13h9v9H2zM13 13h9v9h-9z"/></symbol>
+      <symbol id="download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 15v4a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-4"/></symbol>
+      <symbol id="close" viewBox="0 0 24 24"><path d="m6 6 12 12M6 18 18 6"/></symbol>
+      <symbol id="moon" viewBox="0 0 24 24"><path d="M21 13.5a9 9 0 0 1-10.5-10.5A9 9 0 1 0 21 13.5Z"/></symbol>
+      <symbol id="sun" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M2 12h2m16 0h2M5 5l1.4 1.4m11.2 11.2L19 19M5 19l1.4-1.4M17.6 6.4 19 5"/></symbol>
+    </svg>
+    <main>
+      <div class="intro">
+        <header>
+          <a class="brand" href="#top"><img src="/icon.png" alt="" width="40" height="40" />dogeCalendar</a>
+          <nav>
+            <a class="jump" href="#features" data-en="Features">功能亮点</a>
+            <a class="jump" href="#preview" data-en="Try it">桌面体验</a>
+            <a class="jump" href="#get" data-en="Download">下载</a>
+            <a class="repo" href="https://github.com/l9rw/dogeCalendar" target="_blank" rel="noopener" aria-label="GitHub">
+              <svg aria-hidden="true"><use href="#github"/></svg><span>GitHub</span>
+              <svg class="external" aria-hidden="true" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></svg>
+            </a>
+            <div class="utilities">
+              <button id="language" lang="en" aria-label="Switch to English">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M2 5h12M8 2v3m3 0Q10 13 3 17m2-9q1 3 6 7m1 6 5-12 5 12m-8-4h6"/></svg>
+                <span data-en="中">EN</span>
+              </button>
+              <button id="theme" class="theme-toggle" aria-label="切换深色模式">
+                <svg class="moon" aria-hidden="true"><use href="#moon"/></svg>
+                <svg class="sun" aria-hidden="true"><use href="#sun"/></svg>
+              </button>
+            </div>
+          </nav>
+        </header>
+        <section class="hero at-start">
+          <div id="banner">
+            <div class="film-screen">
+              <video id="banner-video" muted playsinline preload="none" aria-label="dogeCalendar 宣传片" data-label="dogeCalendar film" aria-describedby="film-description">
+                <track kind="subtitles" label="English" src="/intro.en.vtt" srclang="en">
+              </video>
+              <canvas aria-hidden="true"></canvas>
+            </div>
+            <div class="banner-tools">
+              <button id="banner-toggle" aria-controls="banner-video" aria-label="播放短片">
+                <svg aria-hidden="true" viewBox="0 0 24 24" fill="currentColor">
+                  <path class="play" d="M7 4.8a1 1 0 0 1 1.5-.86l12 7.2a1 1 0 0 1 0 1.72l-12 7.2A1 1 0 0 1 7 19.2Z"/>
+                  <path class="pause" d="M5 5q0-1 1-1h3q1 0 1 1v14q0 1-1 1H6q-1 0-1-1Zm9 0q0-1 1-1h3q1 0 1 1v14q0 1-1 1h-3q-1 0-1-1Z"/>
+                </svg>
+              </button>
+              <button class="watch" aria-haspopup="dialog" aria-controls="film">
+                <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M11 4 5.8 9H2v6h3.8L11 20zM15 8.5a5 5 0 0 1 0 7M18 5a9 9 0 0 1 0 14"/></svg>
+                <span data-en="Watch with sound">有声播放</span><time datetime="PT16S">0:16</time>
+              </button>
+            </div>
+          </div>
+          <div class="pitch">
+            <div>
+              <h1><span data-en="Your calendar,">桌面日历，</span><br><span data-en="one click away">一键唤起</span><span class="period" data-en=".">。</span></h1>
+              <p data-en="Open it from the taskbar or menu bar. Check lunar dates, plan around holidays and count down to a birthday.">点开任务栏时钟或菜单栏，查下次连休还有几天，给家人的农历生日设个倒计时。</p>
+            </div>
+            <div class="actions">
+              <a class="pill primary" href="https://github.com/l9rw/dogeCalendar/releases/latest" target="_blank" rel="noopener">
+                <svg aria-hidden="true"><use href="#download"/></svg><span data-en="Free download">免费下载</span>
+              </a>
+              <div class="systems">
+                <svg aria-hidden="true"><use href="#windows"/></svg>Windows
+                <svg aria-hidden="true"><use href="#apple"/></svg>macOS
+              </div>
+            </div>
+          </div>
+        </section>
+      </div>
+
+      <section id="features" class="wrap" aria-label="功能亮点" data-label="Features">
+        <article>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="3" y="5" width="18" height="16" rx="3"/><path d="M7.5 3v4m9-4v4M3 10h18m-13.5 5 3 3 5-5"/></svg>
+          <h2 data-en="Lunar dates and holidays">农历节气与调休</h2>
+          <p data-en="Switch between month and year views. Look up lunar dates and solar terms offline, with days off and make-up workdays marked.">月历、年历随时切换。离线查农历和节气，哪天放假、哪天补班都有标记。</p>
+        </article>
+        <article>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5.7 9a6.3 6.3 0 1 1 12.6 0c0 5 2.3 6.2 2.3 7.3 0 .6-.5 1.1-1.1 1.1h-15c-.6 0-1.1-.5-1.1-1.1C3.4 15.2 5.7 14 5.7 9ZM10 20q2 2.3 4 0"/></svg>
+          <h2 data-en="Recurring countdowns">生日与纪念日倒计时</h2>
+          <p data-en="Set a birthday once and repeat it every Gregorian or lunar year. See the countdown right on the calendar.">公历、农历生日都能按年重复。设好一次，月历上就能看到离下次生日还有几天。</p>
+        </article>
+        <article>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><rect x="4" y="2" width="16" height="20" rx="3"/><path d="M8 7h8m-8 5h.5m3.25 0h.5m3.25 0h.5m-8 5h.5m3.25 0h.5m3.25 0h.5"/></svg>
+          <h2 data-en="Date calculator">日期与工作日计算</h2>
+          <p data-en="Convert between lunar and Gregorian dates. Count days between dates, including working days when Chinese holiday schedules are available.">公历、农历相互换算。有调休数据时，还能算出两个日期之间有多少个工作日。</p>
+        </article>
+        <article>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="9.5"/><ellipse cx="12" cy="12" rx="4.2" ry="9.5"/><path d="M2.5 12h19"/></svg>
+          <h2 data-en="Weather and world clocks">天气与世界时钟</h2>
+          <p data-en="Compare local times across cities. Enable network access and weather to see the forecast for your selected date when available.">对照不同城市的当地时间。启用天气并允许联网后，点选日期即可查看可用预报。</p>
+        </article>
+        <article>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 3v18h18M6 15l4-5 4 3 7-8m-5 0h5v5"/></svg>
+          <h2 data-en="Market watchlist">自选行情</h2>
+          <p data-en="Add A-shares, Hong Kong and US stocks by code. Filter by market or follow indices and exchange rates. Quotes require internet access and may be delayed.">输入代码添加 A 股、港股和美股，按市场看涨跌，也能查指数和汇率。行情需联网，数据可能延迟。</p>
+        </article>
+        <article>
+          <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 7h4m5 0h9M3 17h9m5 0h4"/><circle cx="9.5" cy="7" r="2.5"/><circle cx="14.5" cy="17" r="2.5"/></svg>
+          <h2 data-en="A layout of your own">自定义日期详情</h2>
+          <p data-en="Show, hide or reorder lunar dates, countdowns, weather and the Chinese almanac. Preview changes as you go.">农历、倒计时、天气和黄历按需开关。调整显示顺序时，旁边就能预览效果。</p>
+        </article>
+      </section>
+
+      <section id="preview" class="wrap">
+        <h2 data-en="Try it on your desktop">在桌面上试一试</h2>
+        <div id="demo">
+          <div class="demo-tools">
+            <div role="tablist" aria-label="平台预览" data-label="Platform preview">
+              <button id="tab-windows" role="tab" aria-selected="true" aria-controls="desktop"><svg aria-hidden="true"><use href="#windows"/></svg>Windows</button>
+              <button id="tab-macos" role="tab" aria-selected="false" tabindex="-1" aria-controls="desktop"><svg aria-hidden="true"><use href="#apple"/></svg>macOS</button>
+            </div>
+            <button class="expand" aria-label="放大预览" data-label="Enlarge preview" aria-haspopup="dialog">
+              <svg aria-hidden="true" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6m0 4v6h-6M4 14v6h6"/></svg>
+            </button>
+            <button class="close" aria-label="关闭预览" data-label="Close preview"><svg aria-hidden="true"><use href="#close"/></svg></button>
+          </div>
+          <div id="desktop" role="tabpanel" aria-labelledby="tab-windows" data-platform="windows">
+            <div class="taskbar">
+              <img src="/taskbar-start.svg" alt=""><img src="/taskbar-search.svg" alt=""><img src="/taskbar-explorer.svg" alt="">
+              <button class="trigger" aria-label="任务栏时钟" data-label="Taskbar clock" aria-expanded="true" aria-controls="panel">09:41<br>2026/9/18</button>
+            </div>
+            <div class="menubar">
+              <svg aria-hidden="true"><use href="#apple"/></svg>
+              <b>Finder</b>
+              <button class="trigger" aria-label="菜单栏日历" data-label="Menu bar calendar" aria-expanded="true" aria-controls="panel">18</button>
+              <span data-en="Fri Sep 18">9月18日 周五</span> 09:41
+            </div>
+            <div class="dock">
+              <img src="/dock-finder.png" alt=""><img src="/dock-safari.png" alt=""><img src="/dock-mail.png" alt=""><img src="/dock-calendar.png" alt="">
+            </div>
+            <div id="panel" class="calendar"></div>
+          </div>
+          <p class="hint">
+            <span data-en="Click the taskbar clock. The default app shortcut is Ctrl + Shift + D.">点击右下角的时钟展开或收起日历。应用默认快捷键为 Ctrl + Shift + D。</span>
+            <span hidden data-en="Click the date in the menu bar. The default app shortcut is ⌘ + Shift + D.">点击右上角菜单栏的日期图标展开或收起日历。应用默认快捷键为 ⌘ + Shift + D。</span>
+            <span data-en="Select a date to see details in this September 2026 demo.">试着点一下 9 月 25 日，看看中秋节的农历日期。</span>
+          </p>
+        </div>
+      </section>
+      <section id="get" class="get wrap">
+        <h2 data-en="Free and open source">免费开源，无需注册</h2>
+        <p data-en="New installs start offline. Choose the .exe for Windows x64 or the .dmg for Macs with Apple silicon.">首次安装默认离线。Windows x64 请选择 .exe，Apple 芯片的 Mac 请选择 .dmg。</p>
+        <a class="pill primary" href="https://github.com/l9rw/dogeCalendar/releases/latest" target="_blank" rel="noopener">
+          <svg aria-hidden="true"><use href="#download"/></svg><span data-en="Download dogeCalendar">下载 dogeCalendar</span>
+        </a>
+      </section>
+    </main>
+    <footer class="wrap">
+      <a href="#top" class="brand"><img src="/icon.png" width="30" height="30" alt="">dogeCalendar</a>
+      <a href="https://github.com/l9rw/dogeCalendar/blob/main/LICENSE">Apache 2.0</a>
+      <a href="https://github.com/l9rw/dogeCalendar">GitHub ↗</a>
+    </footer>
+    <dialog id="enlarged" aria-label="桌面交互预览" data-label="Interactive desktop preview"></dialog>
+    <dialog id="film" aria-label="dogeCalendar 宣传片" data-label="dogeCalendar film" aria-describedby="film-description">
+      <p hidden id="film-description" data-en="Change the Windows short date format, show the weekday above the date in the macOS menu bar, then add Kweichow Moutai to your watchlist and filter for A-shares.">调整 Windows 系统短日期格式，在 macOS 菜单栏同时显示星期和日期，再把贵州茅台加入自选并筛选 A 股。</p>
+      <div class="film-bar">
+        <b>dogeCalendar</b>
+        <a href="./dogeCalendar.mp4" download data-en="Download film">下载短片</a>
+        <button id="film-theme" class="theme-toggle" aria-label="切换深色模式">
+          <svg class="moon" aria-hidden="true"><use href="#moon"/></svg>
+          <svg class="sun" aria-hidden="true"><use href="#sun"/></svg>
+        </button>
+        <button class="close" aria-label="关闭短片" data-label="Close film"><svg aria-hidden="true"><use href="#close"/></svg></button>
+      </div>
+      <div class="film-screen">
+        <video controls playsinline preload="none">
+          <track kind="subtitles" label="English" src="/intro.en.vtt" srclang="en">
+        </video>
+        <canvas aria-hidden="true"></canvas>
+      </div>
+    </dialog>
+  </body>
+</html>

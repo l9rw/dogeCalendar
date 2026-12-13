@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { createDailyCalendarOpenHandler, openDestination, type OpenTarget } from "./services/dailyCalendarOpen";
@@ -343,6 +343,7 @@ function CalendarApp() {
   const [showToolbarMenu, setShowToolbarMenu] = useState(false);
   const toolbarMenu = useRef<HTMLDivElement>(null);
   const toolbarToggle = useRef<HTMLButtonElement>(null);
+  const todayCell = useRef<HTMLButtonElement>(null);
   const [showDateJump, setShowDateJump] = useState(false);
   const [holidayYears, setHolidayYears] = useState<Record<number, HolidayYear>>(getCachedHolidayYears);
   const wheelGesture = useRef({ lastEvent: -Infinity, delta: 0, handled: false });
@@ -361,6 +362,11 @@ function CalendarApp() {
   const markedDates = useMemo(() => new Set(countdowns?.data?.occurrences.map((item) => dateKey(new Date(item.target_at * 1000)))), [countdowns?.data]);
   const nextEvent = countdowns?.data?.next;
   const nextEventDate = nextEvent ? new Date(nextEvent.target_at * 1000) : null;
+  useLayoutEffect(() => {
+    // Set initial focus once, without moving it back on month changes or panel reopens.
+    todayCell.current?.focus({ preventScroll: true });
+  }, []);
+
   useEffect(() => {
     if (isMac && "__TAURI_INTERNALS__" in window) {
       void invoke("menu_bar_labels_set", { labels: menuBarLabels(inChinese ? "zh_CN" : "en_US") }).catch(console.error);
@@ -866,6 +872,7 @@ function CalendarApp() {
                     title={`${dateKey(day.date)} ${day.holiday ?? day.label ?? day.lunarLabel}`}
                     aria-pressed={selectedDay}
                     aria-current={day.isToday ? "date" : undefined}
+                    ref={day.isToday ? todayCell : undefined}
                   >
                     {day.weekNumber !== undefined && <b className="week-mark">{t("week")}{day.weekNumber}</b>}
                      <span className="solar-day">{day.date.getDate()}{showHolidays && day.isWorkday && <b className="work-mark">{t("calendar.work")}</b>}</span>
