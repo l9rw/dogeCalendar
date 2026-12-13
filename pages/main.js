@@ -8,6 +8,7 @@ const languageKey = "dogeCalendar-landing-language";
 const themeToggles = document.querySelectorAll(".theme-toggle");
 const languageToggle = $("#language");
 const motion = matchMedia("(prefers-reduced-motion: reduce)");
+const touchScreen = matchMedia("(pointer: coarse)");
 const hero = $(".hero");
 const banner = $("#banner video");
 const introKey = "dogeCalendar-landing-intro-played";
@@ -24,6 +25,8 @@ let english = false;
 let bannerVisible = false;
 let wantsPlayback = !motion.matches && !read(introKey);
 let skipUHD = false;
+let measuredWidth = 0;
+let videoPixels = 0;
 const bannerPlayer = createPlayer(banner);
 const filmPlayer = createPlayer(video);
 
@@ -123,12 +126,19 @@ function updateBannerButton() {
 
 function syncMedia() {
   const suffix = root.dataset.theme === "dark" ? "-dark" : "";
-  // A Retina display needs more source pixels than its CSS width suggests.
-  const pixels = Math.min(banner.clientWidth, banner.clientHeight * 16 / 9) * devicePixelRatio;
+  // On phones, toolbar changes can alter viewport height mid-shot. Re-evaluate
+  // quality on rotation or a real width change without reloading on every scroll.
+  const width = banner.clientWidth * devicePixelRatio;
+  if (!touchScreen.matches || width !== measuredWidth) {
+    measuredWidth = width;
+    videoPixels = Math.min(width, banner.clientHeight * devicePixelRatio * 16 / 9);
+  }
   const saveData = navigator.connection?.saveData;
-  const useUHD = pixels > 1920 && !skipUHD && !saveData;
-  const movie = "./dogeCalendar" + (useUHD ? "-4k" : "") + suffix + ".mp4";
-  const preview = pixels <= 1600 || saveData ? "./banner" + suffix + ".mp4" : movie;
+  const useUHD = videoPixels > 1920 && !skipUHD && !saveData;
+  // Keep cached byte ranges from the original encode out of the repaired videos.
+  const file = suffix + ".mp4?v=2";
+  const movie = "./dogeCalendar" + (useUHD ? "-4k" : "") + file;
+  const preview = videoPixels <= 1600 || saveData ? "./banner" + file : movie;
   filmDownload.href = movie;
   filmPlayer.setSource(movie, "./poster" + suffix + ".jpg");
 

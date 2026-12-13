@@ -10,11 +10,15 @@ esac
 frames=${2:-pages/artwork/frames}
 input="$frames/banner-$1"
 out="$frames/site"
+if [ ! -s "$input/0480.bmp" ]; then
+  echo "Wait for Blender to finish rendering all 480 frames in $input." >&2
+  exit 1
+fi
 mkdir -p "$out"
 
 # Use the same frames and soundtrack at every size. Keep digits and glyphs sharp
 # when scaling down and place the MP4 index before the media for progressive playback.
-ffmpeg -y -framerate 30 -start_number 1 -i "$input/%04d.bmp" -i "$frames/music.wav" \
+ffmpeg -y -xerror -framerate 30 -start_number 1 -i "$input/%04d.bmp" -i "$frames/music.wav" \
   -filter_complex_threads 3 -filter_complex "
     [0:v]split=3[large][medium][small];
     [large]scale=out_color_matrix=bt709:out_range=tv,format=yuv420p,unsharp=5:5:0.45:3:3:0[uhd];
@@ -29,6 +33,8 @@ ffmpeg -y -framerate 30 -start_number 1 -i "$input/%04d.bmp" -i "$frames/music.w
   -map '[compact]' -an -c:v libx264 -threads 3 -preset medium -crf 19 -g 60 \
     -colorspace bt709 -color_trc bt709 -color_primaries bt709 \
     -movflags +faststart "$out/banner$suffix.mp4"
+
+sh "$(dirname "$0")/verify.sh" "$out/banner$suffix.mp4" "$out/dogeCalendar$suffix.mp4" "$out/dogeCalendar-4k$suffix.mp4"
 
 ffmpeg -y -i "$out/dogeCalendar-4k$suffix.mp4" -frames:v 1 -update 1 "$input/first.png"
 cwebp -q 95 "$input/first.png" -o "$out/banner$suffix.webp"
